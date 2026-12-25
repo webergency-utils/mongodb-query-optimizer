@@ -1,7 +1,7 @@
 import { DEFAULT_GUARANTEE_CONTEXT, GuaranteeContext } from '../guarantees.js';
 import { PipelinePass } from './types.js';
 import { proveBucketFilterPushdown } from './bucket-pushdown-proofs.js';
-import { isEqual } from '../utils.js';
+import { hasPrecedingPrefilter } from './helpers.js';
 
 export class BucketFilterPushdownPass implements PipelinePass
 {
@@ -23,13 +23,7 @@ export class BucketFilterPushdownPass implements PipelinePass
 
                 if( proof )
                 {
-                    const alreadyPresent = (
-                        result.length > 0
-                        && result[ result.length - 1 ]?.$match !== undefined
-                        && isEqual( result[ result.length - 1 ].$match, proof.prefilterStage.$match )
-                    );
-
-                    if( !alreadyPresent )
+                    if( !hasPrecedingPrefilter( result, proof.prefilterStage.$match ))
                     {
                         result.push( proof.prefilterStage );
                     }

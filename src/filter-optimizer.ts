@@ -7,6 +7,7 @@ import
     withCandidateFilterRuleProfile
 }
 from './filter-rule-registry';
+import { getActiveSession, withOptimizationSession } from './session.js';
 import
 {
     isFilterContradiction,
@@ -18,6 +19,7 @@ import
 {
     GuaranteeContext,
     OptimizerOptions,
+    isScalarField,
     resolveFilterGuarantees
 }
 from './guarantees';
@@ -49,7 +51,12 @@ function optimizeOperatorChildren(
     {
         if( operator === '$not' || operator === '$elemMatch' )
         {
-            const optimized = applyFilterSweep( value, rules, context );
+            let optimized = applyFilterSweep( value, rules, context );
+
+            if( operator === '$elemMatch' && isOperatorSubdocument( optimized ))
+            {
+                optimized = simplifyFieldIntervals( optimized, optimized !== value, true );
+            }
 
             if( optimized !== value )
             {
@@ -79,7 +86,12 @@ function optimizeOperatorChildren(
                     && isPlainObject( item.$elemMatch )
                 )
                 {
-                    const sweptElemMatch = applyFilterSweep( item.$elemMatch, rules, context );
+                    let sweptElemMatch = applyFilterSweep( item.$elemMatch, rules, context );
+
+                    if( isOperatorSubdocument( sweptElemMatch ))
+                    {
+                        sweptElemMatch = simplifyFieldIntervals( sweptElemMatch, sweptElemMatch !== item.$elemMatch, true );
+                    }
 
                     if( sweptElemMatch !== item.$elemMatch )
                     {
@@ -133,9 +145,83 @@ function isRegexLike( val: unknown ): boolean
         || Boolean( val && typeof val === 'object' && ( val as any )._bsontype === 'BSONRegExp' );
 }
 
+function hasFieldExistenceGuarantee( operatorDocument: Record<string, any> ): boolean
+{
+    const hasRangeOp = (
+        extractComparableBound( operatorDocument.$gt, false ) !== undefined
+        || extractComparableBound( operatorDocument.$gte, false ) !== undefined
+        || extractComparableBound( operatorDocument.$lt, false ) !== undefined
+        || extractComparableBound( operatorDocument.$lte, false ) !== undefined
+        || extractComparableBound( operatorDocument.$gt, true ) !== undefined
+        || extractComparableBound( operatorDocument.$gte, true ) !== undefined
+        || extractComparableBound( operatorDocument.$lt, true ) !== undefined
+        || extractComparableBound( operatorDocument.$lte, true ) !== undefined
+    );
+
+    if( hasRangeOp ){ return true }
+
+    if( '$eq' in operatorDocument && isSafeImplicitEqualityValue( operatorDocument.$eq ))
+    {
+        return true;
+    }
+
+    return (
+        Array.isArray( operatorDocument.$in )
+        && operatorDocument.$in.length > 0
+        && operatorDocument.$in.every( isSafeImplicitEqualityValue )
+    );
+}
+
+function conditionRequiresExistence( cond: unknown ): boolean
+{
+    if( isSafeImplicitEqualityValue( cond )){ return true }
+
+    if( !isPlainObject( cond )){ return false }
+
+    return cond.$exists === true || hasFieldExistenceGuarantee( cond );
+}
+
+function isOidLikeQuad( item: any ): boolean
+{
+    return (
+        item._bsontype === 'ObjectId'
+        && !isPlainObject( item )
+        && typeof item.i0 === 'number'
+        && typeof item.i1 === 'number'
+        && typeof item.i2 === 'number'
+        && typeof item.i3 === 'number'
+    );
+}
+
+function getOidKey( item: any ): string
+{
+    const ctorName = item.constructor?.name ?? '';
+
+    return `${ ctorName }:${ item.i0 }:${ item.i1 }:${ item.i2 }:${ item.i3 }`;
+}
+
+function isHexIdObject( item: any ): boolean
+{
+    return (
+        !isPlainObject( item )
+        && ( item._bsontype === 'ObjectId' || typeof item.toHexString === 'function' )
+    );
+}
+
+function getHexKey( item: any ): string
+{
+    const tag = item._bsontype ?? item.constructor?.name ?? '';
+    const hex = typeof item.toHexString === 'function'
+        ? item.toHexString()
+        : String( item );
+
+    return `${ tag }:${ hex }`;
+}
+
 function simplifyFieldIntervals(
-    inputDocument   : Record<string, any>,
-    alreadyCloned   = false
+    inputDocument               : Record<string, any>,
+    alreadyCloned               = false,
+    allowScalarIntervalCollapse = false
 ): Record<string, any>
 {
     let operatorDocument = inputDocument;
@@ -232,6 +318,7 @@ function buildFastForbiddenChecker( forbiddenItems: readonly unknown[] ): ( item
     let hexSet: Set<string> | undefined;
     let oidTable: Int32Array | undefined;
     let oidMask = 0;
+    let oidKeySet: Set<string> | undefined;
     const nonPrimitives: unknown[] = [];
 
     const len = forbiddenItems.length;
@@ -243,43 +330,52 @@ function buildFastForbiddenChecker( forbiddenItems: readonly unknown[] ): ( item
             if( Object.is( item, -0 )){ hasNegZero = true }
             else { primitiveSet ??= new Set(); primitiveSet.add( item ); }
         }
-        else if(
-            typeof item.i0 === 'number'
-            && typeof item.i1 === 'number'
-            && typeof item.i2 === 'number'
-            && typeof item.i3 === 'number'
-        )
+        else if( isOidLikeQuad( item ))
         {
-            if( oidTable === undefined )
+            if( len >= 65536 )
             {
-                let cap = 16;
-                while( cap < len * 2 && cap < 131072 ){ cap <<= 1 }
-                oidMask = cap - 1;
-                oidTable = new Int32Array( cap ).fill( -1 );
+                oidKeySet ??= new Set<string>();
+                oidKeySet.add( getOidKey( item ));
             }
-            const { i0, i1, i2, i3 } = item;
-            const hash = ( i0 ^ ( i1 * 31 ) ^ ( i2 * 101 ) ^ ( i3 * 1009 )) >>> 0;
-            let slot = hash & oidMask;
-            while( oidTable[ slot ] !== -1 )
+            else
             {
-                const ex = forbiddenItems[ oidTable[ slot ]! ] as any;
-                if( ex.i0 === i0 && ex.i1 === i1 && ex.i2 === i2 && ex.i3 === i3 )
+                if( oidTable === undefined )
                 {
-                    break;
+                    let cap = 16;
+                    while( cap < len * 2 ){ cap <<= 1 }
+                    oidMask = cap - 1;
+                    oidTable = new Int32Array( cap ).fill( -1 );
                 }
-                slot = ( slot + 1 ) & oidMask;
+                const { i0, i1, i2, i3 } = item;
+                const hash = ( i0 ^ ( i1 * 31 ) ^ ( i2 * 101 ) ^ ( i3 * 1009 )) >>> 0;
+                let slot = hash & oidMask;
+                while( oidTable[ slot ] !== -1 )
+                {
+                    const ex = forbiddenItems[ oidTable[ slot ]! ] as any;
+                    if(
+                        ex.constructor === item.constructor
+                        && ex.i0 === i0
+                        && ex.i1 === i1
+                        && ex.i2 === i2
+                        && ex.i3 === i3
+                    )
+                    {
+                        break;
+                    }
+                    slot = ( slot + 1 ) & oidMask;
+                }
+                oidTable[ slot ] = i;
             }
-            oidTable[ slot ] = i;
         }
         else if( item instanceof Date )
         {
             dateSet ??= new Set();
             dateSet.add( item.getTime() );
         }
-        else if( item && ( item._bsontype === 'ObjectId' || typeof item.toHexString === 'function' ))
+        else if( isHexIdObject( item ))
         {
             hexSet ??= new Set();
-            hexSet.add( typeof item.toHexString === 'function' ? item.toHexString() : String( item ));
+            hexSet.add( getHexKey( item ));
         }
         else
         {
@@ -294,25 +390,32 @@ function buildFastForbiddenChecker( forbiddenItems: readonly unknown[] ): ( item
             if( Object.is( target, -0 )){ return hasNegZero }
             return primitiveSet !== undefined && primitiveSet.has( target );
         }
-        if(
-            oidTable !== undefined
-            && typeof ( target as any ).i0 === 'number'
-            && typeof ( target as any ).i1 === 'number'
-            && typeof ( target as any ).i2 === 'number'
-            && typeof ( target as any ).i3 === 'number'
-        )
+        if( isOidLikeQuad( target ))
         {
-            const { i0, i1, i2, i3 } = target as any;
-            const hash = ( i0 ^ ( i1 * 31 ) ^ ( i2 * 101 ) ^ ( i3 * 1009 )) >>> 0;
-            let slot = hash & oidMask;
-            while( oidTable[ slot ] !== -1 )
+            if( oidKeySet !== undefined )
             {
-                const ex = forbiddenItems[ oidTable[ slot ]! ] as any;
-                if( ex.i0 === i0 && ex.i1 === i1 && ex.i2 === i2 && ex.i3 === i3 )
+                return oidKeySet.has( getOidKey( target ));
+            }
+            if( oidTable !== undefined )
+            {
+                const { i0, i1, i2, i3 } = target as any;
+                const hash = ( i0 ^ ( i1 * 31 ) ^ ( i2 * 101 ) ^ ( i3 * 1009 )) >>> 0;
+                let slot = hash & oidMask;
+                while( oidTable[ slot ] !== -1 )
                 {
-                    return true;
+                    const ex = forbiddenItems[ oidTable[ slot ]! ] as any;
+                    if(
+                        ex.constructor === ( target as any ).constructor
+                        && ex.i0 === i0
+                        && ex.i1 === i1
+                        && ex.i2 === i2
+                        && ex.i3 === i3
+                    )
+                    {
+                        return true;
+                    }
+                    slot = ( slot + 1 ) & oidMask;
                 }
-                slot = ( slot + 1 ) & oidMask;
             }
             return false;
         }
@@ -320,14 +423,29 @@ function buildFastForbiddenChecker( forbiddenItems: readonly unknown[] ): ( item
         {
             return dateSet !== undefined && dateSet.has( target.getTime() );
         }
-        if( hexSet !== undefined && target && ( ( target as any )._bsontype === 'ObjectId' || typeof ( target as any ).toHexString === 'function' ))
+        if( hexSet !== undefined && isHexIdObject( target ))
         {
-            const hex = typeof ( target as any ).toHexString === 'function' ? ( target as any ).toHexString() : String( target );
-            return hexSet.has( hex );
+            return hexSet.has( getHexKey( target ));
         }
         return containsValue( nonPrimitives, target );
     };
 }
+
+    if( operatorDocument.$exists === false && hasFieldExistenceGuarantee( operatorDocument ))
+    {
+        return { $in: [] };
+    }
+
+    if( operatorDocument.$exists === true && hasFieldExistenceGuarantee( operatorDocument ))
+    {
+        if( !owned )
+        {
+            operatorDocument = { ...operatorDocument };
+            owned = true;
+        }
+
+        delete operatorDocument.$exists;
+    }
 
     const hasCrossFilterTarget = (
         '$eq' in operatorDocument
@@ -465,7 +583,7 @@ function buildFastForbiddenChecker( forbiddenItems: readonly unknown[] ): ( item
         finalUpper = { val: lte, strict: false };
     }
 
-    if( finalLower !== undefined && finalUpper !== undefined )
+    if( allowScalarIntervalCollapse && finalLower !== undefined && finalUpper !== undefined )
     {
         const isContradiction =
             finalLower.val > finalUpper.val
@@ -491,27 +609,33 @@ function buildFastForbiddenChecker( forbiddenItems: readonly unknown[] ): ( item
 
     if( eqVal !== undefined )
     {
+        let invalid = false;
+
         if( finalLower !== undefined )
         {
-            const invalid = finalLower.strict ? eqVal <= finalLower.val : eqVal < finalLower.val;
-
-            if( invalid ){ return { $in: [] } }
+            invalid = finalLower.strict ? eqVal <= finalLower.val : eqVal < finalLower.val;
         }
 
-        if( finalUpper !== undefined )
+        if( !invalid && finalUpper !== undefined )
         {
-            const invalid = finalUpper.strict ? eqVal >= finalUpper.val : eqVal > finalUpper.val;
-
-            if( invalid ){ return { $in: [] } }
+            invalid = finalUpper.strict ? eqVal >= finalUpper.val : eqVal > finalUpper.val;
         }
 
-        const { $gt: _1, $gte: _2, $lt: _3, $lte: _4, ...rest } = operatorDocument;
+        if( invalid )
+        {
+            if( allowScalarIntervalCollapse ){ return { $in: [] } }
+        }
+        else
+        {
+            const { $gt: _1, $gte: _2, $lt: _3, $lte: _4, ...rest } = operatorDocument;
 
-        return rest;
+            return rest;
+        }
     }
 
     if(
-        Array.isArray( operatorDocument.$in )
+        allowScalarIntervalCollapse
+        && Array.isArray( operatorDocument.$in )
         && operatorDocument.$in.length > 0
     )
     {
@@ -1401,12 +1525,18 @@ function simplifyCrossAndNegations(
     }
 
     const forbiddenMap = new Map<string, unknown[]>();
+    const missingFields = new Set<string>();
 
     for( const [ key, val ] of Object.entries( filter ))
     {
         if( !key.startsWith( '$' ))
         {
             addForbiddenScalarsFromCondition( key, val, forbiddenMap );
+
+            if( isPlainObject( val ) && val.$exists === false )
+            {
+                missingFields.add( key );
+            }
         }
     }
 
@@ -1419,11 +1549,16 @@ function simplifyCrossAndNegations(
             if( !key.startsWith( '$' ))
             {
                 addForbiddenScalarsFromCondition( key, val, forbiddenMap );
+
+                if( isPlainObject( val ) && val.$exists === false )
+                {
+                    missingFields.add( key );
+                }
             }
         }
     }
 
-    if( forbiddenMap.size === 0 )
+    if( forbiddenMap.size === 0 && missingFields.size === 0 )
     {
         return filter;
     }
@@ -1436,6 +1571,11 @@ function simplifyCrossAndNegations(
         if( key.startsWith( '$' ))
         {
             continue;
+        }
+
+        if( missingFields.has( key ) && conditionRequiresExistence( val ))
+        {
+            return { [ key ]: { $in: [] } };
         }
 
         const forbidden = forbiddenMap.get( key );
@@ -1478,6 +1618,11 @@ function simplifyCrossAndNegations(
 
             if( !key.startsWith( '$' ))
             {
+                if( missingFields.has( key ) && conditionRequiresExistence( val ))
+                {
+                    return { [ key ]: { $in: [] } };
+                }
+
                 const forbidden = forbiddenMap.get( key );
 
                 if( forbidden )
@@ -1517,9 +1662,10 @@ function simplifyCrossAndNegations(
 }
 
 function sweepFilterBranches(
-    branches    : readonly any[],
-    rules       : readonly FilterRule[],
-    context     : GuaranteeContext
+    branches        : readonly any[],
+    rules           : readonly FilterRule[],
+    context         : GuaranteeContext,
+    rulesApplied?   : Set<string>
 ): any[]
 {
     let nextBranches: any[] | undefined;
@@ -1527,7 +1673,7 @@ function sweepFilterBranches(
     for( let i = 0; i < branches.length; i++ )
     {
         const condition = branches[ i ];
-        const swept = applyFilterSweep( condition, rules, context );
+        const swept = applyFilterSweep( condition, rules, context, rulesApplied );
 
         if( swept !== condition && nextBranches === undefined )
         {
@@ -1544,9 +1690,10 @@ function sweepFilterBranches(
 }
 
 function applyFilterDocumentSweep(
-    filter  : Record<string, any>,
-    rules   : readonly FilterRule[],
-    context : GuaranteeContext
+    filter          : Record<string, any>,
+    rules           : readonly FilterRule[],
+    context         : GuaranteeContext,
+    rulesApplied?   : Set<string>
 ): any
 {
     const specialNormalized = normalizeSpecialFilterOperators( filter, rules, context );
@@ -1571,14 +1718,25 @@ function applyFilterDocumentSweep(
 
         if(( key === '$and' || key === '$or' ) && Array.isArray( value ))
         {
-            optimizedValue = sweepFilterBranches( value, rules, context );
+            optimizedValue = sweepFilterBranches( value, rules, context, rulesApplied );
         }
         else if( !key.startsWith( '$' ) && isOperatorSubdocument( value ))
         {
             optimizedValue = optimizeOperatorChildren( value, rules, context );
-            optimizedValue = simplifyFieldIntervals( optimizedValue, optimizedValue !== value );
+            optimizedValue = simplifyFieldIntervals(
+                optimizedValue,
+                optimizedValue !== value,
+                isScalarField( key, context )
+            );
 
-            if( Array.isArray( optimizedValue.$in ) && optimizedValue.$in.length === 0 )
+            if(
+                ( Array.isArray( optimizedValue.$in ) && optimizedValue.$in.length === 0 )
+                || (
+                    isPlainObject( optimizedValue.$elemMatch )
+                    && Array.isArray( optimizedValue.$elemMatch.$in )
+                    && optimizedValue.$elemMatch.$in.length === 0
+                )
+            )
             {
                 return { [ key ]: { $in: [] } };
             }
@@ -1605,6 +1763,11 @@ function applyFilterDocumentSweep(
         }
 
         const next = rule.apply( current, context, current === ownedClone );
+
+        if( next !== current )
+        {
+            rulesApplied?.add( rule.id );
+        }
 
         if(
             next !== current
@@ -1633,31 +1796,132 @@ function applyFilterDocumentSweep(
     return current;
 }
 
-const fixedPointFilters = new WeakSet<object>();
-const productionFilterResultCache = new WeakMap<object, Record<string, any>>();
-
-function applyFilterSweep( filter: any, rules: readonly FilterRule[], context: GuaranteeContext ): any
+export interface FilterOptimizationReport<T = any>
 {
-    if(
-        !isPlainObject( filter )
-        || ( isUsingProductionFilterRules( rules ) && fixedPointFilters.has( filter ))
-    )
+    readonly filter         : T
+    readonly changed        : boolean
+    readonly sweeps         : number
+    readonly rulesApplied   : readonly string[]
+    readonly hitBudgetLimit : boolean
+}
+
+function applyFilterSweep(
+    filter          : any,
+    rules           : readonly FilterRule[],
+    context         : GuaranteeContext,
+    rulesApplied?   : Set<string>
+): any
+{
+    if( !isPlainObject( filter ))
     {
         return filter;
     }
 
-    const result = applyFilterDocumentSweep( filter, rules, context );
+    const fixedPointCache = isUsingProductionFilterRules( rules )
+        ? getActiveSession()?.fixedPointFilters
+        : undefined;
+
+    if( fixedPointCache?.has( filter ))
+    {
+        return filter;
+    }
+
+    const result = applyFilterDocumentSweep( filter, rules, context, rulesApplied );
 
     if(
         result === filter
-        && isUsingProductionFilterRules( rules )
+        && fixedPointCache !== undefined
         && ( !Array.isArray( filter.$or ) || consolidateOrSameFieldDocument( filter ) === filter )
     )
     {
-        fixedPointFilters.add( filter );
+        fixedPointCache.add( filter );
     }
 
     return result;
+}
+
+function optimizeFilterWithRulesDetailed(
+    filter      : any,
+    rules       : readonly FilterRule[],
+    sweepBudget = DEFAULT_FILTER_SWEEP_BUDGET,
+    context     : GuaranteeContext
+): { filter: any; sweeps: number; rulesApplied: string[]; hitBudgetLimit: boolean }
+{
+    return withOptimizationSession(() =>
+    {
+        if( !isPlainObject( filter ) || hasCycle( filter ))
+        {
+            return { filter, sweeps: 0, rulesApplied: [], hitBudgetLimit: false };
+        }
+
+        const fixedPointCache = isUsingProductionFilterRules( rules )
+            ? getActiveSession()?.fixedPointFilters
+            : undefined;
+
+        if(
+            rules.length === 0
+            || !Number.isSafeInteger( sweepBudget )
+            || sweepBudget <= 0
+            || ( fixedPointCache !== undefined && fixedPointCache.has( filter ))
+        )
+        {
+            return { filter, sweeps: 0, rulesApplied: [], hitBudgetLimit: false };
+        }
+
+        const rulesApplied = new Set<string>();
+
+        try
+        {
+            let current = filter;
+            const history: Record<string, any>[] = [ current ];
+
+            for( let sweep = 0; sweep < sweepBudget; sweep++ )
+            {
+                let next = applyFilterSweep( current, rules, context, rulesApplied );
+
+                if( isPlainObject( next ) && Array.isArray( next.$or ))
+                {
+                    next = consolidateOrSameFieldDocument( next );
+                }
+
+                if( next === current || isEqual( next, current ))
+                {
+                    fixedPointCache?.add( current );
+
+                    return {
+                        filter         : current,
+                        sweeps         : sweep + 1,
+                        rulesApplied   : Array.from( rulesApplied ),
+                        hitBudgetLimit : false
+                    };
+                }
+
+                if( sweep > 0 && containsValue( history, next ))
+                {
+                    return {
+                        filter,
+                        sweeps         : sweep + 1,
+                        rulesApplied   : Array.from( rulesApplied ),
+                        hitBudgetLimit : false
+                    };
+                }
+
+                history.push( next );
+                current = next;
+            }
+
+            return {
+                filter,
+                sweeps         : sweepBudget,
+                rulesApplied   : Array.from( rulesApplied ),
+                hitBudgetLimit : true
+            };
+        }
+        catch
+        {
+            return { filter, sweeps: 0, rulesApplied: [], hitBudgetLimit: false };
+        }
+    });
 }
 
 function optimizeFilterWithRules(
@@ -1667,77 +1931,7 @@ function optimizeFilterWithRules(
     context     : GuaranteeContext
 ): any
 {
-    if( !isPlainObject( filter ) || hasCycle( filter ))
-    {
-        return filter;
-    }
-
-    const isProd = isUsingProductionFilterRules( rules );
-
-    if(
-        rules.length === 0
-        || !Number.isSafeInteger( sweepBudget )
-        || sweepBudget <= 0
-        || ( isProd && fixedPointFilters.has( filter ))
-    )
-    {
-        return filter;
-    }
-
-    if( isProd && sweepBudget === DEFAULT_FILTER_SWEEP_BUDGET )
-    {
-        const cached = productionFilterResultCache.get( filter );
-
-        if( cached !== undefined )
-        {
-            return cached;
-        }
-    }
-
-    try
-    {
-        let current = filter;
-        const history: Record<string, any>[] = [ current ];
-
-        for( let sweep = 0; sweep < sweepBudget; sweep++ )
-        {
-            let next = applyFilterSweep( current, rules, context );
-
-            if( isPlainObject( next ) && Array.isArray( next.$or ))
-            {
-                next = consolidateOrSameFieldDocument( next );
-            }
-
-            if( next === current || isEqual( next, current ))
-            {
-                if( isProd )
-                {
-                    fixedPointFilters.add( current );
-
-                    if( sweepBudget === DEFAULT_FILTER_SWEEP_BUDGET )
-                    {
-                        productionFilterResultCache.set( filter, current );
-                    }
-                }
-
-                return current;
-            }
-
-            if( sweep > 0 && containsValue( history, next ))
-            {
-                return filter;
-            }
-
-            history.push( next );
-            current = next;
-        }
-
-        return filter;
-    }
-    catch
-    {
-        return filter;
-    }
+    return optimizeFilterWithRulesDetailed( filter, rules, sweepBudget, context ).filter;
 }
 
 export function optimizeFilter<T = any>( filter: any, options?: OptimizerOptions ): T
@@ -1748,6 +1942,57 @@ export function optimizeFilter<T = any>( filter: any, options?: OptimizerOptions
         DEFAULT_FILTER_SWEEP_BUDGET,
         options
     ) as T;
+}
+
+/**
+ * Optimizes a standalone filter and returns a diagnostic report listing the
+ * sweep count, rules applied, and whether the result changed.
+ */
+export function optimizeFilterWithReport<T = any>(
+    filter  : any,
+    options?: OptimizerOptions
+): FilterOptimizationReport<T>
+{
+    try
+    {
+        if( !isPlainObject( filter ))
+        {
+            return {
+                filter         : filter as T,
+                changed        : false,
+                sweeps         : 0,
+                rulesApplied   : [],
+                hitBudgetLimit : false
+            };
+        }
+
+        const context = resolveFilterGuarantees( options );
+        const detailed = optimizeFilterWithRulesDetailed(
+            filter,
+            getActiveFilterRules(),
+            DEFAULT_FILTER_SWEEP_BUDGET,
+            context
+        );
+        const result = isPlainObject( detailed.filter ) ? { ...detailed.filter } : detailed.filter;
+
+        return {
+            filter         : result as T,
+            changed        : !isEqual( result, filter ),
+            sweeps         : detailed.sweeps,
+            rulesApplied   : detailed.rulesApplied,
+            hitBudgetLimit : detailed.hitBudgetLimit
+        };
+    }
+    catch
+    {
+        return {
+            filter         : filter as T,
+            changed        : false,
+            sweeps         : 0,
+            rulesApplied   : [],
+            hitBudgetLimit : false
+        };
+    }
 }
 
 /**

@@ -1,3 +1,5 @@
+import { getActiveSession } from './session.js';
+
 export const MAX_ANALYZED_ARRAY_LENGTH = 64;
 
 function equalBytes( a: Uint8Array, b: Uint8Array ): boolean
@@ -123,8 +125,6 @@ function compareBsonValues(
     return null;
 }
 
-const acyclicObjects = new WeakSet<object>();
-
 function recordCyclePair(
     a       : object,
     b       : object,
@@ -240,7 +240,8 @@ function isEqualInternal(
         if( objA.length === 0 ){ return true }
 
         let activeSeen = seen;
-        let pairRecorded = acyclicObjects.has( objA ) && acyclicObjects.has( objB );
+        const acyclic = getActiveSession()?.acyclicObjects;
+        let pairRecorded = acyclic !== undefined && acyclic.has( objA ) && acyclic.has( objB );
 
         for( let i = 0; i < objA.length; i++ )
         {
@@ -368,7 +369,8 @@ function isEqualInternal(
     if( keysA.length === 0 && symbolsA.length === 0 ){ return true }
 
     let activeSeen = seen;
-    let pairRecorded = acyclicObjects.has( objA ) && acyclicObjects.has( objB );
+    const acyclic = getActiveSession()?.acyclicObjects;
+    let pairRecorded = acyclic !== undefined && acyclic.has( objA ) && acyclic.has( objB );
 
     for( let i = 0; i < keysA.length; i++ )
     {
@@ -447,7 +449,42 @@ export function containsValue( items: readonly unknown[], target: unknown ): boo
 
 export const MAX_COMPLEX_ARRAY_LENGTH = 64;
 
-const dedupedArraysCache = new WeakSet<object>();
+function isOidLikeQuad( item: any ): boolean
+{
+    return (
+        item._bsontype === 'ObjectId'
+        && !isPlainObject( item )
+        && typeof item.i0 === 'number'
+        && typeof item.i1 === 'number'
+        && typeof item.i2 === 'number'
+        && typeof item.i3 === 'number'
+    );
+}
+
+function getOidKey( item: any ): string
+{
+    const ctorName = item.constructor?.name ?? '';
+
+    return `${ ctorName }:${ item.i0 }:${ item.i1 }:${ item.i2 }:${ item.i3 }`;
+}
+
+function isHexIdObject( item: any ): boolean
+{
+    return (
+        !isPlainObject( item )
+        && ( item._bsontype === 'ObjectId' || typeof item.toHexString === 'function' )
+    );
+}
+
+function getHexKey( item: any ): string
+{
+    const tag = item._bsontype ?? item.constructor?.name ?? '';
+    const hex = typeof item.toHexString === 'function'
+        ? item.toHexString()
+        : String( item );
+
+    return `${ tag }:${ hex }`;
+}
 
 export function deduplicateBoundedArray<T>(
     items   : readonly T[],
@@ -461,7 +498,9 @@ export function deduplicateBoundedArray<T>(
         return items as T[];
     }
 
-    if( dedupedArraysCache.has( items as object ))
+    const dedupedCache = getActiveSession()?.dedupedArrays;
+
+    if( dedupedCache?.has( items as object ))
     {
         return items as T[];
     }
@@ -472,6 +511,7 @@ export function deduplicateBoundedArray<T>(
     let hexSet: Set<string> | undefined;
     let oidTable: Int32Array | undefined;
     let oidMask = 0;
+    let oidKeySet: Set<string> | undefined;
     let nonPrimitives: T[] | undefined;
 
     let result: T[] | undefined;
@@ -509,46 +549,59 @@ export function deduplicateBoundedArray<T>(
                 }
             }
         }
-        else if(
-            typeof ( item as any ).i0 === 'number'
-            && typeof ( item as any ).i1 === 'number'
-            && typeof ( item as any ).i2 === 'number'
-            && typeof ( item as any ).i3 === 'number'
-        )
+        else if( isOidLikeQuad( item ))
         {
-            if( oidTable === undefined )
+            if( len >= 65536 )
             {
-                let cap = 16;
-                while( cap < len * 2 && cap < 131072 ){ cap <<= 1 }
-                oidMask = cap - 1;
-                oidTable = new Int32Array( cap ).fill( -1 );
-            }
+                oidKeySet ??= new Set<string>();
+                const key = getOidKey( item );
 
-            const { i0, i1, i2, i3 } = item as any;
-            const hash = ( i0 ^ ( i1 * 31 ) ^ ( i2 * 101 ) ^ ( i3 * 1009 )) >>> 0;
-            let slot = hash & oidMask;
-
-            while( oidTable[ slot ] !== -1 )
-            {
-                const ex = items[ oidTable[ slot ]! ] as any;
-
-                if(
-                    ex.i0 === i0
-                    && ex.i1 === i1
-                    && ex.i2 === i2
-                    && ex.i3 === i3
-                )
+                if( oidKeySet.has( key ))
                 {
                     isDup = true;
-                    break;
+                }
+                else
+                {
+                    oidKeySet.add( key );
+                }
+            }
+            else
+            {
+                if( oidTable === undefined )
+                {
+                    let cap = 16;
+                    while( cap < len * 2 ){ cap <<= 1 }
+                    oidMask = cap - 1;
+                    oidTable = new Int32Array( cap ).fill( -1 );
                 }
 
-                slot = ( slot + 1 ) & oidMask;
-            }
+                const { i0, i1, i2, i3 } = item as any;
+                const hash = ( i0 ^ ( i1 * 31 ) ^ ( i2 * 101 ) ^ ( i3 * 1009 )) >>> 0;
+                let slot = hash & oidMask;
 
-            if( !isDup )
-            {
-                oidTable[ slot ] = i;
+                while( oidTable[ slot ] !== -1 )
+                {
+                    const ex = items[ oidTable[ slot ]! ] as any;
+
+                    if(
+                        ex.constructor === ( item as any ).constructor
+                        && ex.i0 === i0
+                        && ex.i1 === i1
+                        && ex.i2 === i2
+                        && ex.i3 === i3
+                    )
+                    {
+                        isDup = true;
+                        break;
+                    }
+
+                    slot = ( slot + 1 ) & oidMask;
+                }
+
+                if( !isDup )
+                {
+                    oidTable[ slot ] = i;
+                }
             }
         }
         else if( item instanceof Date )
@@ -565,23 +618,18 @@ export function deduplicateBoundedArray<T>(
                 dateSet.add( time );
             }
         }
-        else if(
-            ( item as any )._bsontype === 'ObjectId'
-            || typeof ( item as any ).toHexString === 'function'
-        )
+        else if( isHexIdObject( item ))
         {
             hexSet ??= new Set<string>();
-            const hex = typeof ( item as any ).toHexString === 'function'
-                ? ( item as any ).toHexString()
-                : String( item );
+            const hexKey = getHexKey( item );
 
-            if( hexSet.has( hex ))
+            if( hexSet.has( hexKey ))
             {
                 isDup = true;
             }
             else
             {
-                hexSet.add( hex );
+                hexSet.add( hexKey );
             }
         }
         else
@@ -622,11 +670,13 @@ export function deduplicateBoundedArray<T>(
     if( result !== undefined )
     {
         result.length = writeIdx;
-        dedupedArraysCache.add( result );
+        dedupedCache?.add( result );
+
         return result;
     }
 
-    dedupedArraysCache.add( items as object );
+    dedupedCache?.add( items as object );
+
     return items as T[];
 }
 
@@ -679,18 +729,24 @@ export function isOperatorSubdocument( val: unknown ): boolean
     return hasKey;
 }
 
-export const rewriteSafeBsonArrays = new WeakSet<object>();
-
 export function hasCycle( val: unknown ): boolean
 {
-    return objectHasCycle( val, new WeakSet(), acyclicObjects );
+    const session = getActiveSession();
+
+    return objectHasCycle(
+        val,
+        new WeakSet(),
+        session ? session.acyclicObjects : new WeakSet(),
+        session?.rewriteSafeBsonArrays
+    );
 }
 
 function objectHasCycle(
-    val     : unknown,
-    active  : WeakSet<object>,
-    visited : WeakSet<object>
- ): boolean
+    val                     : unknown,
+    active                  : WeakSet<object>,
+    visited                 : WeakSet<object>,
+    rewriteSafeBsonArrays?  : WeakSet<object>
+): boolean
 {
     if( !val || typeof val !== 'object' ){ return false }
 
@@ -742,11 +798,11 @@ function objectHasCycle(
 
                 allSafeBsonLeaves = false;
 
-                if( typeof item === 'object' && objectHasCycle( item, active, visited )){ return true }
+                if( typeof item === 'object' && objectHasCycle( item, active, visited, rewriteSafeBsonArrays )){ return true }
             }
         }
 
-        if( allSafeBsonLeaves )
+        if( allSafeBsonLeaves && rewriteSafeBsonArrays )
         {
             rewriteSafeBsonArrays.add( val );
         }
@@ -755,7 +811,7 @@ function objectHasCycle(
     {
         for( const key in val )
         {
-            if( objectHasCycle( ( val as Record<string, unknown> )[ key ], active, visited )){ return true }
+            if( objectHasCycle( ( val as Record<string, unknown> )[ key ], active, visited, rewriteSafeBsonArrays )){ return true }
         }
     }
 

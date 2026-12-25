@@ -2,7 +2,17 @@ import { isPlainObject } from './utils';
 
 export interface ToAbstractQueryOptions
 {
-    // Reserved for future options
+    /** Preserve collection names (`from` in `$lookup`/`$graphLookup`, `coll` in `$unionWith`). */
+    readonly preserveCollectionNames? : boolean
+    /** Preserve regex flags as `<RegExp:flags>` when non-empty. */
+    readonly preserveRegexFlags?      : boolean
+    /** Append cardinality bucket suffix `(0)`, `(1)`, `(n)` to `$in`/`$nin` array shapes. */
+    readonly bucketInCardinality?     : boolean
+}
+
+function compareCodeUnits( a: string, b: string ): number
+{
+    return a < b ? -1 : ( a > b ? 1 : 0 );
 }
 
 export interface FormatAbstractQueryOptions
@@ -65,7 +75,7 @@ function isBsonType( val: unknown, typeName: string ): boolean
     return Boolean( val && typeof val === 'object' && ( val as any )._bsontype === typeName );
 }
 
-function getScalarTypeTag( val: unknown ): string | null
+function getScalarTypeTag( val: unknown, options: ToAbstractQueryOptions = {} ): string | null
 {
     if( val === null )
     {
@@ -97,14 +107,30 @@ function getScalarTypeTag( val: unknown ): string | null
         return '<unknown>';
     }
 
+    if( val instanceof Map || val instanceof Set )
+    {
+        return '<unknown>';
+    }
+
     if( val instanceof Date )
     {
         return '<Date>';
     }
 
-    if( val instanceof RegExp || isBsonType( val, 'BSONRegExp' ))
+    if( val instanceof RegExp )
     {
-        return '<RegExp>';
+        return options.preserveRegexFlags && val.flags
+            ? `<RegExp:${ val.flags }>`
+            : '<RegExp>';
+    }
+
+    if( isBsonType( val, 'BSONRegExp' ))
+    {
+        const opts = ( val as { options?: unknown } ).options;
+
+        return options.preserveRegexFlags && typeof opts === 'string' && opts.length > 0
+            ? `<RegExp:${ opts }>`
+            : '<RegExp>';
     }
 
     if( isBinary( val ))
@@ -182,7 +208,12 @@ interface AbstractionContext
     readonly parentStage?       : string
 }
 
-function toAbstractQueryInternal( query: unknown, context: AbstractionContext = {}): string
+function toAbstractQueryInternal(
+    query   : unknown,
+    context : AbstractionContext = {},
+    options : ToAbstractQueryOptions = {},
+    seen    : WeakSet<object> = new WeakSet()
+): string
 {
     if( query === null )
     {
@@ -234,7 +265,7 @@ function toAbstractQueryInternal( query: unknown, context: AbstractionContext = 
         return '<number>';
     }
 
-    const scalarTag = getScalarTypeTag( query );
+    const scalarTag = getScalarTypeTag( query, options );
 
     if( scalarTag !== null )
     {
@@ -243,269 +274,269 @@ function toAbstractQueryInternal( query: unknown, context: AbstractionContext = 
 
     if( Array.isArray( query ))
     {
+        if( seen.has( query ))
+        {
+            return '<circular>';
+        }
+
         if( query.length === 0 )
         {
-            return '[]';
+            return options.bucketInCardinality && ( context.parentOperator === '$in' || context.parentOperator === '$nin' )
+                ? '[](0)'
+                : '[]';
         }
 
-        if( !context.inPipeline && isAggregationPipeline( query ))
+        seen.add( query );
+
+        try
         {
-            const stages = query.map(( stage ) =>
+            if( !context.inPipeline && isAggregationPipeline( query ))
             {
-                return toAbstractQueryInternal( stage, { inPipeline: true });
-            });
+                const stages = query.map(( stage ) =>
+                {
+                    return toAbstractQueryInternal( stage, { inPipeline: true }, options, seen );
+                });
 
-            return `[${ stages.join( ',' ) }]`;
+                return `[${ stages.join( ',' ) }]`;
+            }
+
+            const shapeSet = new Set<string>();
+
+            for( let i = 0; i < query.length; i++ )
+            {
+                shapeSet.add( toAbstractQueryInternal( query[ i ], context, options, seen ));
+            }
+
+            const uniqueShapes = Array.from( shapeSet ).sort( compareCodeUnits );
+            const base = `[${ uniqueShapes.join( ',' ) }]`;
+
+            if( options.bucketInCardinality && ( context.parentOperator === '$in' || context.parentOperator === '$nin' ))
+            {
+                return query.length === 1 ? `${ base }(1)` : `${ base }(n)`;
+            }
+
+            return base;
         }
-
-        const shapeSet = new Set<string>();
-
-        for( let i = 0; i < query.length; i++ )
+        finally
         {
-            shapeSet.add( toAbstractQueryInternal( query[ i ], context ));
+            seen.delete( query );
         }
-
-        const uniqueShapes = Array.from( shapeSet ).sort(( a, b ) => a.localeCompare( b ));
-
-        return `[${ uniqueShapes.join( ',' ) }]`;
     }
 
     if( isPlainObject( query ) || ( typeof query === 'object' && query !== null ))
     {
-        const keys = Object.keys( query ).sort(( a, b ) => a.localeCompare( b ));
+        if( seen.has( query ))
+        {
+            return '<circular>';
+        }
+
+        const keys = Object.keys( query ).sort( compareCodeUnits );
         if( keys.length === 0 )
         {
             return '{}';
         }
 
-        const entries: string[] = [];
+        seen.add( query );
 
-        for( const key of keys )
+        try
         {
-            const val = ( query as Record<string, any> )[ key ];
+            const entries: string[] = [];
 
-            if( key === '$unset' )
+            for( const key of keys )
             {
-                if( typeof val === 'string' )
+                const val = ( query as Record<string, any> )[ key ];
+
+                if( key === '$unset' )
+                {
+                    if( typeof val === 'string' )
+                    {
+                        entries.push( `${ JSON.stringify( key ) }:${ JSON.stringify( val ) }` );
+                        continue;
+                    }
+
+                    if( Array.isArray( val ))
+                    {
+                        const sortedFields = val.map(( field ) =>
+                        {
+                            if( typeof field === 'string' )
+                            {
+                                return JSON.stringify( field );
+                            }
+                            return toAbstractQueryInternal( field, context, options, seen );
+                        }).sort( compareCodeUnits );
+
+                        entries.push( `${ JSON.stringify( key ) }:[${ sortedFields.join( ',' ) }]` );
+                        continue;
+                    }
+                }
+
+                if( key === '$getField' && typeof val === 'string' )
                 {
                     entries.push( `${ JSON.stringify( key ) }:${ JSON.stringify( val ) }` );
                     continue;
                 }
 
-                if( Array.isArray( val ))
-                {
-                    const sortedFields = val.map(( field ) =>
-                    {
-                        if( typeof field === 'string' )
-                        {
-                            return JSON.stringify( field );
-                        }
-                        return toAbstractQueryInternal( field, context );
-                    }).sort(( a, b ) => a.localeCompare( b ));
-
-                    entries.push( `${ JSON.stringify( key ) }:[${ sortedFields.join( ',' ) }]` );
-                    continue;
-                }
-            }
-
-            if( key === '$getField' && typeof val === 'string' )
-            {
-                entries.push( `${ JSON.stringify( key ) }:${ JSON.stringify( val ) }` );
-                continue;
-            }
-
-            if(( key === '$limit' || key === '$skip' ) && typeof val === 'number' )
-            {
-                entries.push( `${ JSON.stringify( key ) }:${ String( val ) }` );
-                continue;
-            }
-
-            if(( key === '$count' || key === '$unwind' ) && typeof val === 'string' )
-            {
-                entries.push( `${ JSON.stringify( key ) }:${ JSON.stringify( val ) }` );
-                continue;
-            }
-
-            let childContext: AbstractionContext = {
-                ...context,
-                isIdentifier: false,
-                isIndex: false,
-                parentOperator: key.startsWith( '$' ) ? key : context.parentOperator
-            };
-
-            if( key.startsWith( '$' ))
-            {
-                childContext = {
-                    ...childContext,
-                    isProjectionSpec: false,
-                    isSortSpec: false,
-                    isExpression: true,
-                    parentOperator: key
-                };
-
-                if( context.inPipeline )
-                {
-                    if( key === '$match' )
-                    {
-                        childContext = { inPipeline: true, isExpression: false, parentStage: '$match', parentOperator: '$match' };
-                    }
-                    else if( key === '$project' )
-                    {
-                        childContext = {
-                            inPipeline: true,
-                            isExpression: false,
-                            isProjectionSpec: true,
-                            parentStage: '$project',
-                            parentOperator: '$project'
-                        };
-                    }
-                    else if( key === '$sort' )
-                    {
-                        childContext = {
-                            inPipeline: true,
-                            isExpression: false,
-                            isSortSpec: true,
-                            parentStage: '$sort',
-                            parentOperator: '$sort'
-                        };
-                    }
-                    else
-                    {
-                        childContext = { inPipeline: true, isExpression: true, parentStage: key, parentOperator: key };
-                    }
-                }
-                else if( key === '$sort' )
-                {
-                    childContext = { ...childContext, isExpression: false, isSortSpec: true, parentOperator: key };
-                }
-                else if( key === '$project' )
-                {
-                    childContext = { ...childContext, isExpression: false, isProjectionSpec: true, parentOperator: key };
-                }
-                else if(
-                    key === '$expr' ||
-                    key === '$map' ||
-                    key === '$filter' ||
-                    key === '$getField' ||
-                    key === '$setField' ||
-                    key === '$unsetField' ||
-                    key === '$cond' ||
-                    key === '$switch' ||
-                    key === '$arrayElemAt' ||
-                    key === '$slice' ||
-                    key === '$indexOfArray' ||
-                    key === '$indexOfCP' ||
-                    key === '$indexOfBytes' ||
-                    key === '$substrCP' ||
-                    key === '$substrBytes' ||
-                    key === '$substr' ||
-                    key === '$range'
-                )
-                {
-                    childContext = { ...childContext, isExpression: true, parentOperator: key };
-                }
-            }
-
-            if( key === 'sortBy' )
-            {
-                childContext = { ...childContext, isSortSpec: true };
-            }
-
-            const COUNT_LIMIT_OPERATORS = new Set([
-                '$firstN', '$lastN', '$topN', '$bottomN', '$maxN', '$minN'
-            ]);
-            if( key === 'n' && (
-                COUNT_LIMIT_OPERATORS.has( context.parentOperator ?? '' ) ||
-                COUNT_LIMIT_OPERATORS.has( context.parentStage ?? '' )
-            ))
-            {
-                childContext = { ...childContext, isIndex: true };
-            }
-
-            if( key === 'size' && ( context.parentStage === '$sample' || context.parentOperator === '$sample' ))
-            {
-                childContext = { ...childContext, isIndex: true };
-            }
-
-            if( key === 'format' && context.parentOperator === '$dateToString' )
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if( key === 'unit' && (( context.parentOperator ?? '' ).startsWith( '$date' ) || context.parentStage === '$setWindowFields' || context.parentOperator === '$setWindowFields' || context.parentOperator === 'window' ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if( key === 'binSize' && ( context.parentOperator ?? '' ).startsWith( '$date' ))
-            {
-                childContext = { ...childContext, isIndex: true };
-            }
-            else if( key === '$options' || ( key === 'options' && ( context.parentOperator ?? '' ).startsWith( '$regex' )))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if( key === '$type' )
-            {
-                childContext = { ...childContext, isIdentifier: true, isIndex: true };
-            }
-
-            if(( key === 'documents' || key === 'range' ) && (
-                context.parentOperator === 'window' ||
-                context.parentOperator === '$setWindowFields' ||
-                context.parentStage === '$setWindowFields'
-            ) && Array.isArray( val ))
-            {
-                const elements = val.map(( elem ) =>
-                {
-                    if( typeof elem === 'number' )
-                    {
-                        return String( elem );
-                    }
-
-                    if( typeof elem === 'string' )
-                    {
-                        return JSON.stringify( elem );
-                    }
-
-                    return toAbstractQueryInternal( elem, childContext );
-                });
-
-                entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
-                continue;
-            }
-
-            if( key === '$arrayElemAt' && Array.isArray( val ))
-            {
-                const exprContext: AbstractionContext = {
-                    ...childContext,
-                    isExpression: true,
-                    parentOperator: key
-                };
-                const elements = val.map(( elem, idx ) =>
-                {
-                    if( idx === 1 && typeof elem === 'number' )
-                    {
-                        return String( elem );
-                    }
-                    return toAbstractQueryInternal( elem, {
-                        ...exprContext,
-                        isIndex: idx === 1
-                    });
-                });
-                entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
-                continue;
-            }
-
-            if( key === '$slice' )
-            {
-                if( typeof val === 'number' )
+                if(( key === '$limit' || key === '$skip' ) && typeof val === 'number' )
                 {
                     entries.push( `${ JSON.stringify( key ) }:${ String( val ) }` );
                     continue;
                 }
 
-                if( Array.isArray( val ))
+                if(( key === '$count' || key === '$unwind' ) && typeof val === 'string' )
                 {
-                    const isProjectionSlice = val.length === 2 && typeof val[ 0 ] === 'number' && typeof val[ 1 ] === 'number';
+                    entries.push( `${ JSON.stringify( key ) }:${ JSON.stringify( val ) }` );
+                    continue;
+                }
+
+                let childContext: AbstractionContext = {
+                    ...context,
+                    isIdentifier: false,
+                    isIndex: false,
+                    parentOperator: key.startsWith( '$' ) ? key : context.parentOperator
+                };
+
+                if( key.startsWith( '$' ))
+                {
+                    childContext = {
+                        ...childContext,
+                        isProjectionSpec: false,
+                        isSortSpec: false,
+                        isExpression: true,
+                        parentOperator: key
+                    };
+
+                    if( context.inPipeline )
+                    {
+                        if( key === '$match' )
+                        {
+                            childContext = { inPipeline: true, isExpression: false, parentStage: '$match', parentOperator: '$match' };
+                        }
+                        else if( key === '$project' )
+                        {
+                            childContext = {
+                                inPipeline: true,
+                                isExpression: false,
+                                isProjectionSpec: true,
+                                parentStage: '$project',
+                                parentOperator: '$project'
+                            };
+                        }
+                        else if( key === '$sort' )
+                        {
+                            childContext = {
+                                inPipeline: true,
+                                isExpression: false,
+                                isSortSpec: true,
+                                parentStage: '$sort',
+                                parentOperator: '$sort'
+                            };
+                        }
+                        else
+                        {
+                            childContext = { inPipeline: true, isExpression: true, parentStage: key, parentOperator: key };
+                        }
+                    }
+                    else if( key === '$sort' )
+                    {
+                        childContext = { ...childContext, isExpression: false, isSortSpec: true, parentOperator: key };
+                    }
+                    else if( key === '$project' )
+                    {
+                        childContext = { ...childContext, isExpression: false, isProjectionSpec: true, parentOperator: key };
+                    }
+                    else if(
+                        key === '$expr' ||
+                        key === '$map' ||
+                        key === '$filter' ||
+                        key === '$getField' ||
+                        key === '$setField' ||
+                        key === '$unsetField' ||
+                        key === '$cond' ||
+                        key === '$switch' ||
+                        key === '$arrayElemAt' ||
+                        key === '$slice' ||
+                        key === '$indexOfArray' ||
+                        key === '$indexOfCP' ||
+                        key === '$indexOfBytes' ||
+                        key === '$substrCP' ||
+                        key === '$substrBytes' ||
+                        key === '$substr' ||
+                        key === '$range'
+                    )
+                    {
+                        childContext = { ...childContext, isExpression: true, parentOperator: key };
+                    }
+                }
+
+                if( key === 'sortBy' )
+                {
+                    childContext = { ...childContext, isSortSpec: true };
+                }
+
+                const COUNT_LIMIT_OPERATORS = new Set([
+                    '$firstN', '$lastN', '$topN', '$bottomN', '$maxN', '$minN'
+                ]);
+                if( key === 'n' && (
+                    COUNT_LIMIT_OPERATORS.has( context.parentOperator ?? '' ) ||
+                    COUNT_LIMIT_OPERATORS.has( context.parentStage ?? '' )
+                ))
+                {
+                    childContext = { ...childContext, isIndex: true };
+                }
+
+                if( key === 'size' && ( context.parentStage === '$sample' || context.parentOperator === '$sample' ))
+                {
+                    childContext = { ...childContext, isIndex: true };
+                }
+
+                if( key === 'format' && context.parentOperator === '$dateToString' )
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'unit' && (( context.parentOperator ?? '' ).startsWith( '$date' ) || context.parentStage === '$setWindowFields' || context.parentOperator === '$setWindowFields' || context.parentOperator === 'window' ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'binSize' && ( context.parentOperator ?? '' ).startsWith( '$date' ))
+                {
+                    childContext = { ...childContext, isIndex: true };
+                }
+                else if( key === '$options' || ( key === 'options' && ( context.parentOperator ?? '' ).startsWith( '$regex' )))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === '$type' )
+                {
+                    childContext = { ...childContext, isIdentifier: true, isIndex: true };
+                }
+
+                if(( key === 'documents' || key === 'range' ) && (
+                    context.parentOperator === 'window' ||
+                    context.parentOperator === '$setWindowFields' ||
+                    context.parentStage === '$setWindowFields'
+                ) && Array.isArray( val ))
+                {
+                    const elements = val.map(( elem ) =>
+                    {
+                        if( typeof elem === 'number' )
+                        {
+                            return String( elem );
+                        }
+
+                        if( typeof elem === 'string' )
+                        {
+                            return JSON.stringify( elem );
+                        }
+
+                        return toAbstractQueryInternal( elem, childContext, options, seen );
+                    });
+
+                    entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
+                    continue;
+                }
+
+                if( key === '$arrayElemAt' && Array.isArray( val ))
+                {
                     const exprContext: AbstractionContext = {
                         ...childContext,
                         isExpression: true,
@@ -513,237 +544,289 @@ function toAbstractQueryInternal( query: unknown, context: AbstractionContext = 
                     };
                     const elements = val.map(( elem, idx ) =>
                     {
-                        if( isProjectionSlice )
-                        {
-                            return typeof elem === 'number'
-                                ? String( elem )
-                                : toAbstractQueryInternal( elem, { ...exprContext, isIndex: true });
-                        }
-
-                        if( idx > 0 && typeof elem === 'number' )
+                        if( idx === 1 && typeof elem === 'number' )
                         {
                             return String( elem );
                         }
-                        return toAbstractQueryInternal( elem, { ...exprContext, isIndex: idx > 0 });
+                        return toAbstractQueryInternal( elem, {
+                            ...exprContext,
+                            isIndex: idx === 1
+                        }, options, seen );
                     });
                     entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
                     continue;
                 }
-            }
 
-            if( key === '$indexOfArray' && Array.isArray( val ))
-            {
-                const exprContext: AbstractionContext = {
-                    ...childContext,
-                    isExpression: true,
-                    parentOperator: key
-                };
-                const elements = val.map(( elem, idx ) =>
+                if( key === '$slice' )
                 {
-                    if( idx >= 2 && typeof elem === 'number' )
+                    if( typeof val === 'number' )
                     {
-                        return String( elem );
+                        entries.push( `${ JSON.stringify( key ) }:${ String( val ) }` );
+                        continue;
                     }
-                    return toAbstractQueryInternal( elem, { ...exprContext, isIndex: idx >= 2 });
-                });
-                entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
-                continue;
-            }
 
-            if(( key === '$indexOfCP' || key === '$indexOfBytes' ) && Array.isArray( val ))
-            {
-                const exprContext: AbstractionContext = {
-                    ...childContext,
-                    isExpression: true,
-                    parentOperator: key
-                };
-                const elements = val.map(( elem, idx ) =>
-                {
-                    if( idx >= 2 && typeof elem === 'number' )
+                    if( Array.isArray( val ))
                     {
-                        return String( elem );
-                    }
-                    return toAbstractQueryInternal( elem, { ...exprContext, isIndex: idx >= 2 });
-                });
-                entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
-                continue;
-            }
+                        const isProjectionSlice = val.length === 2 && typeof val[ 0 ] === 'number' && typeof val[ 1 ] === 'number';
+                        const exprContext: AbstractionContext = {
+                            ...childContext,
+                            isExpression: true,
+                            parentOperator: key
+                        };
+                        const elements = val.map(( elem, idx ) =>
+                        {
+                            if( isProjectionSlice )
+                            {
+                                return typeof elem === 'number'
+                                    ? String( elem )
+                                    : toAbstractQueryInternal( elem, { ...exprContext, isIndex: true }, options, seen );
+                            }
 
-            if(( key === '$substrCP' || key === '$substrBytes' || key === '$substr' ) && Array.isArray( val ))
-            {
-                const exprContext: AbstractionContext = {
-                    ...childContext,
-                    isExpression: true,
-                    parentOperator: key
-                };
-                const elements = val.map(( elem, idx ) =>
+                            if( idx > 0 && typeof elem === 'number' )
+                            {
+                                return String( elem );
+                            }
+                            return toAbstractQueryInternal( elem, { ...exprContext, isIndex: idx > 0 }, options, seen );
+                        });
+                        entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
+                        continue;
+                    }
+                }
+
+                if( key === '$indexOfArray' && Array.isArray( val ))
                 {
-                    if( idx >= 1 && typeof elem === 'number' )
+                    const exprContext: AbstractionContext = {
+                        ...childContext,
+                        isExpression: true,
+                        parentOperator: key
+                    };
+                    const elements = val.map(( elem, idx ) =>
                     {
-                        return String( elem );
-                    }
-                    return toAbstractQueryInternal( elem, { ...exprContext, isIndex: idx >= 1 });
-                });
-                entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
-                continue;
-            }
+                        if( idx >= 2 && typeof elem === 'number' )
+                        {
+                            return String( elem );
+                        }
+                        return toAbstractQueryInternal( elem, { ...exprContext, isIndex: idx >= 2 }, options, seen );
+                    });
+                    entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
+                    continue;
+                }
 
-            if( key === '$range' && Array.isArray( val ))
-            {
-                const exprContext: AbstractionContext = {
-                    ...childContext,
-                    isExpression: true,
-                    parentOperator: key
-                };
-                const elements = val.map(( elem ) =>
+                if(( key === '$indexOfCP' || key === '$indexOfBytes' ) && Array.isArray( val ))
                 {
-                    if( typeof elem === 'number' )
+                    const exprContext: AbstractionContext = {
+                        ...childContext,
+                        isExpression: true,
+                        parentOperator: key
+                    };
+                    const elements = val.map(( elem, idx ) =>
                     {
-                        return String( elem );
-                    }
-                    return toAbstractQueryInternal( elem, { ...exprContext, isIndex: true });
-                });
-                entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
-                continue;
-            }
+                        if( idx >= 2 && typeof elem === 'number' )
+                        {
+                            return String( elem );
+                        }
+                        return toAbstractQueryInternal( elem, { ...exprContext, isIndex: idx >= 2 }, options, seen );
+                    });
+                    entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
+                    continue;
+                }
 
-            if( key === 'as' && (
-                context.parentOperator === '$map' ||
-                context.parentOperator === '$filter' ||
-                context.parentStage === '$lookup' ||
-                context.parentStage === '$graphLookup' ||
-                context.parentOperator === '$lookup' ||
-                context.parentOperator === '$graphLookup'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if(( key === 'includeArrayIndex' || key === 'path' ) && (
-                context.parentStage === '$unwind' ||
-                context.parentOperator === '$unwind'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if(( key === 'localField' || key === 'foreignField' ) && (
-                context.parentStage === '$lookup' ||
-                context.parentOperator === '$lookup'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if(( key === 'connectFromField' || key === 'connectToField' || key === 'depthField' ) && (
-                context.parentStage === '$graphLookup' ||
-                context.parentOperator === '$graphLookup'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if( key === 'maxDepth' && (
-                context.parentStage === '$graphLookup' ||
-                context.parentOperator === '$graphLookup'
-            ))
-            {
-                childContext = { ...childContext, isIndex: true };
-            }
-            else if( key === 'buckets' && (
-                context.parentStage === '$bucketAuto' ||
-                context.parentOperator === '$bucketAuto'
-            ))
-            {
-                childContext = { ...childContext, isIndex: true };
-            }
-            else if( key === 'granularity' && (
-                context.parentStage === '$bucketAuto' ||
-                context.parentOperator === '$bucketAuto'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if( key === 'size' && (
-                context.parentStage === '$sample' ||
-                context.parentOperator === '$sample'
-            ))
-            {
-                childContext = { ...childContext, isIndex: true };
-            }
-            else if(( key === 'into' || key === 'on' || key === 'whenMatched' || key === 'whenNotMatched' ) && (
-                context.parentStage === '$merge' ||
-                context.parentOperator === '$merge'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if(( key === 'coll' || key === 'db' ) && (
-                context.parentStage === '$out' ||
-                context.parentOperator === '$out' ||
-                context.parentStage === '$merge' ||
-                context.parentOperator === '$merge'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if( key === 'to' && (
-                context.parentOperator === '$convert' ||
-                context.parentStage === '$convert'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true, isIndex: true };
-            }
-            else if( key === 'method' && (
-                context.parentOperator === '$fill' ||
-                context.parentStage === '$fill'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if( key === 'field' && (
-                context.parentOperator === '$getField' ||
-                context.parentOperator === '$setField' ||
-                context.parentOperator === '$unsetField' ||
-                context.parentStage === '$densify' ||
-                context.parentOperator === '$densify'
-            ))
-            {
-                childContext = { ...childContext, isIdentifier: true };
-            }
-            else if( key === 'partitionByFields' && (
-                context.parentStage === '$densify' ||
-                context.parentOperator === '$densify' ||
-                context.parentStage === '$fill' ||
-                context.parentOperator === '$fill'
-            ) && Array.isArray( val ))
-            {
-                const sortedFields = val.map(( field ) =>
+                if(( key === '$substrCP' || key === '$substrBytes' || key === '$substr' ) && Array.isArray( val ))
                 {
-                    if( typeof field === 'string' )
+                    const exprContext: AbstractionContext = {
+                        ...childContext,
+                        isExpression: true,
+                        parentOperator: key
+                    };
+                    const elements = val.map(( elem, idx ) =>
                     {
-                        return JSON.stringify( field );
-                    }
-                    return toAbstractQueryInternal( field, childContext );
-                }).sort(( a, b ) => a.localeCompare( b ));
+                        if( idx >= 1 && typeof elem === 'number' )
+                        {
+                            return String( elem );
+                        }
+                        return toAbstractQueryInternal( elem, { ...exprContext, isIndex: idx >= 1 }, options, seen );
+                    });
+                    entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
+                    continue;
+                }
 
-                entries.push( `${ JSON.stringify( key ) }:[${ sortedFields.join( ',' ) }]` );
-                continue;
-            }
-
-            if( COMMUTATIVE_BRANCH_OPERATORS.has( key ) && Array.isArray( val ))
-            {
-                const branchShapes = val.map(( branch ) =>
+                if( key === '$range' && Array.isArray( val ))
                 {
-                    return toAbstractQueryInternal( branch, childContext );
-                }).sort(( a, b ) => a.localeCompare( b ));
+                    const exprContext: AbstractionContext = {
+                        ...childContext,
+                        isExpression: true,
+                        parentOperator: key
+                    };
+                    const elements = val.map(( elem ) =>
+                    {
+                        if( typeof elem === 'number' )
+                        {
+                            return String( elem );
+                        }
+                        return toAbstractQueryInternal( elem, { ...exprContext, isIndex: true }, options, seen );
+                    });
+                    entries.push( `${ JSON.stringify( key ) }:[${ elements.join( ',' ) }]` );
+                    continue;
+                }
 
-                entries.push( `${ JSON.stringify( key ) }:[${ branchShapes.join( ',' ) }]` );
+                if( key === 'from' && options.preserveCollectionNames && (
+                    context.parentStage === '$lookup' ||
+                    context.parentStage === '$graphLookup' ||
+                    context.parentOperator === '$lookup' ||
+                    context.parentOperator === '$graphLookup'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'coll' && options.preserveCollectionNames && (
+                    context.parentStage === '$unionWith' ||
+                    context.parentOperator === '$unionWith'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'as' && (
+                    context.parentOperator === '$map' ||
+                    context.parentOperator === '$filter' ||
+                    context.parentStage === '$lookup' ||
+                    context.parentStage === '$graphLookup' ||
+                    context.parentOperator === '$lookup' ||
+                    context.parentOperator === '$graphLookup'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if(( key === 'includeArrayIndex' || key === 'path' ) && (
+                    context.parentStage === '$unwind' ||
+                    context.parentOperator === '$unwind'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if(( key === 'localField' || key === 'foreignField' ) && (
+                    context.parentStage === '$lookup' ||
+                    context.parentOperator === '$lookup'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if(( key === 'connectFromField' || key === 'connectToField' || key === 'depthField' ) && (
+                    context.parentStage === '$graphLookup' ||
+                    context.parentOperator === '$graphLookup'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'maxDepth' && (
+                    context.parentStage === '$graphLookup' ||
+                    context.parentOperator === '$graphLookup'
+                ))
+                {
+                    childContext = { ...childContext, isIndex: true };
+                }
+                else if( key === 'buckets' && (
+                    context.parentStage === '$bucketAuto' ||
+                    context.parentOperator === '$bucketAuto'
+                ))
+                {
+                    childContext = { ...childContext, isIndex: true };
+                }
+                else if( key === 'granularity' && (
+                    context.parentStage === '$bucketAuto' ||
+                    context.parentOperator === '$bucketAuto'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'size' && (
+                    context.parentStage === '$sample' ||
+                    context.parentOperator === '$sample'
+                ))
+                {
+                    childContext = { ...childContext, isIndex: true };
+                }
+                else if(( key === 'into' || key === 'on' || key === 'whenMatched' || key === 'whenNotMatched' ) && (
+                    context.parentStage === '$merge' ||
+                    context.parentOperator === '$merge'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if(( key === 'coll' || key === 'db' ) && (
+                    context.parentStage === '$out' ||
+                    context.parentOperator === '$out' ||
+                    context.parentStage === '$merge' ||
+                    context.parentOperator === '$merge'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'to' && (
+                    context.parentOperator === '$convert' ||
+                    context.parentStage === '$convert'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true, isIndex: true };
+                }
+                else if( key === 'method' && (
+                    context.parentOperator === '$fill' ||
+                    context.parentStage === '$fill'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'field' && (
+                    context.parentOperator === '$getField' ||
+                    context.parentOperator === '$setField' ||
+                    context.parentOperator === '$unsetField' ||
+                    context.parentStage === '$densify' ||
+                    context.parentOperator === '$densify'
+                ))
+                {
+                    childContext = { ...childContext, isIdentifier: true };
+                }
+                else if( key === 'partitionByFields' && (
+                    context.parentStage === '$densify' ||
+                    context.parentOperator === '$densify' ||
+                    context.parentStage === '$fill' ||
+                    context.parentOperator === '$fill'
+                ) && Array.isArray( val ))
+                {
+                    const sortedFields = val.map(( field ) =>
+                    {
+                        if( typeof field === 'string' )
+                        {
+                            return JSON.stringify( field );
+                        }
+                        return toAbstractQueryInternal( field, childContext, options, seen );
+                    }).sort( compareCodeUnits );
+
+                    entries.push( `${ JSON.stringify( key ) }:[${ sortedFields.join( ',' ) }]` );
+                    continue;
+                }
+
+                if( COMMUTATIVE_BRANCH_OPERATORS.has( key ) && Array.isArray( val ))
+                {
+                    const branchShapes = val.map(( branch ) =>
+                    {
+                        return toAbstractQueryInternal( branch, childContext, options, seen );
+                    }).sort( compareCodeUnits );
+
+                    entries.push( `${ JSON.stringify( key ) }:[${ branchShapes.join( ',' ) }]` );
+                }
+                else
+                {
+                    const formattedVal = toAbstractQueryInternal( val, childContext, options, seen );
+                    entries.push( `${ JSON.stringify( key ) }:${ formattedVal }` );
+                }
             }
-            else
-            {
-                const formattedVal = toAbstractQueryInternal( val, childContext );
-                entries.push( `${ JSON.stringify( key ) }:${ formattedVal }` );
-            }
+
+            return `{${ entries.join( ',' ) }}`;
         }
-
-        return `{${ entries.join( ',' ) }}`;
+        finally
+        {
+            seen.delete( query );
+        }
     }
 
     return '<unknown>';
@@ -755,9 +838,42 @@ function toAbstractQueryInternal( query: unknown, context: AbstractionContext = 
  * deduplicates and sorts array types, preserves aggregation field paths ($field),
  * and recursively sorts object keys and commutative logical operator branches ($or, $and, $nor).
  */
-export function toAbstractQuery( query: unknown, _options?: ToAbstractQueryOptions ): string
+export function toAbstractQuery( query: unknown, options?: ToAbstractQueryOptions ): string
 {
-    return toAbstractQueryInternal( query, {} );
+    return toAbstractQueryInternal( query, {}, options ?? {} );
+}
+
+/**
+ * Computes a deterministic, zero-dependency 64-bit hex fingerprint for a query
+ * or precomputed abstract query shape string (compatible with Node.js and browsers).
+ */
+export function hashAbstractQuery( queryOrShape: unknown, options?: ToAbstractQueryOptions ): string
+{
+    const shape = typeof queryOrShape === 'string'
+        ? queryOrShape
+        : toAbstractQuery( queryOrShape, options );
+
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193 ^ 0x9e3779b9;
+
+    for( let i = 0; i < shape.length; i++ )
+    {
+        const code = shape.charCodeAt( i );
+        h1 ^= code;
+        h1 = Math.imul( h1, 0x01000193 );
+        h2 ^= ( code + i ) | 0;
+        h2 = Math.imul( h2, 0x85ebca6b );
+    }
+
+    h1 ^= h1 >>> 16;
+    h1 = Math.imul( h1, 0x85ebca6b );
+    h1 ^= h1 >>> 13;
+
+    h2 ^= h2 >>> 15;
+    h2 = Math.imul( h2, 0xc2b2ae35 );
+    h2 ^= h2 >>> 16;
+
+    return ( h1 >>> 0 ).toString( 16 ).padStart( 8, '0' ) + ( h2 >>> 0 ).toString( 16 ).padStart( 8, '0' );
 }
 
 interface Token

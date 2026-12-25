@@ -167,6 +167,67 @@ export function extractStringConstant( expr: unknown ): string | null
     return null;
 }
 
+function isInt32( value: number ): boolean
+{
+    return Number.isInteger( value ) && value >= -2147483648 && value <= 2147483647;
+}
+
+function roundHalfToEven( value: number ): number
+{
+    const floor = Math.floor( value );
+    const frac = value - floor;
+
+    if( frac === 0.5 )
+    {
+        const rounded = floor % 2 === 0 ? floor : floor + 1;
+
+        return rounded === 0 ? 0 : rounded;
+    }
+
+    const rounded = Math.round( value );
+
+    return rounded === 0 ? 0 : rounded;
+}
+
+function utf8ByteLength( str: string ): number
+{
+    let bytes = 0;
+
+    for( let i = 0; i < str.length; i++ )
+    {
+        const code = str.charCodeAt( i );
+
+        if( code <= 0x7f )
+        {
+            bytes += 1;
+        }
+        else if( code <= 0x7ff )
+        {
+            bytes += 2;
+        }
+        else if( code >= 0xd800 && code <= 0xdbff && i + 1 < str.length )
+        {
+            const next = str.charCodeAt( i + 1 );
+
+            if( next >= 0xdc00 && next <= 0xdfff )
+            {
+                bytes += 4;
+                i++;
+            }
+            else
+            {
+                bytes += 3;
+            }
+        }
+        else
+        {
+            bytes += 3;
+        }
+    }
+
+    return bytes;
+}
+
 function isFiniteNumber( val: unknown ): val is number
 {
     return typeof val === 'number' && Number.isFinite( val );
@@ -583,6 +644,18 @@ export function simplifyExpression( expr: unknown ): unknown
                     return switchSpec.default;
                 }
 
+                const firstTruthyIdx = liveBranches.findIndex(( b ) => isTruthyConstant( b.case ));
+
+                if( firstTruthyIdx > 0 )
+                {
+                    return {
+                        $switch: {
+                            branches : liveBranches.slice( 0, firstTruthyIdx ),
+                            default  : liveBranches[ firstTruthyIdx ]!.then
+                        }
+                    };
+                }
+
                 if( liveBranches.length > 0 && liveBranches.length < switchSpec.branches.length )
                 {
                     return {
@@ -622,21 +695,36 @@ export function simplifyExpression( expr: unknown ): unknown
         {
             if( simplified.$add.every( isFiniteNumber ))
             {
-                return simplified.$add.reduce(( acc, val ) => acc + val, 0 );
+                const raw = simplified.$add.reduce(( acc, val ) => acc + val, 0 );
+
+                if( Number.isFinite( raw ))
+                {
+                    return raw === 0 ? 0 : raw;
+                }
             }
         }
         else if( op === '$multiply' && Array.isArray( simplified.$multiply ) && simplified.$multiply.length >= 1 )
         {
             if( simplified.$multiply.every( isFiniteNumber ))
             {
-                return simplified.$multiply.reduce(( acc, val ) => acc * val, 1 );
+                const raw = simplified.$multiply.reduce(( acc, val ) => acc * val, 1 );
+
+                if( Number.isFinite( raw ))
+                {
+                    return raw === 0 ? 0 : raw;
+                }
             }
         }
         else if( op === '$subtract' && Array.isArray( simplified.$subtract ) && simplified.$subtract.length === 2 )
         {
             if( isFiniteNumber( simplified.$subtract[ 0 ] ) && isFiniteNumber( simplified.$subtract[ 1 ] ))
             {
-                return simplified.$subtract[ 0 ] - simplified.$subtract[ 1 ];
+                const raw = simplified.$subtract[ 0 ] - simplified.$subtract[ 1 ];
+
+                if( Number.isFinite( raw ))
+                {
+                    return raw === 0 ? 0 : raw;
+                }
             }
         }
         else if(
@@ -702,7 +790,7 @@ export function simplifyExpression( expr: unknown ): unknown
 
             if( unary.valid && isFiniteNumber( unary.value ))
             {
-                const raw = op === '$trunc' ? Math.trunc( unary.value ) : Math.round( unary.value );
+                const raw = op === '$trunc' ? Math.trunc( unary.value ) : roundHalfToEven( unary.value );
 
                 return raw === 0 ? 0 : raw;
             }
@@ -716,7 +804,7 @@ export function simplifyExpression( expr: unknown ): unknown
                 && arg[ 1 ] === 0
             )
             {
-                const raw = op === '$trunc' ? Math.trunc( arg[ 0 ] ) : Math.round( arg[ 0 ] );
+                const raw = op === '$trunc' ? Math.trunc( arg[ 0 ] ) : roundHalfToEven( arg[ 0 ] );
 
                 return raw === 0 ? 0 : raw;
             }
@@ -733,7 +821,7 @@ export function simplifyExpression( expr: unknown ): unknown
                 {
                     if( op === '$strLenBytes' )
                     {
-                        return Buffer.byteLength( str, 'utf8' );
+                        return utf8ByteLength( str );
                     }
 
                     if( op === '$strLenCP' )
@@ -927,6 +1015,48 @@ export function simplifyExpression( expr: unknown ): unknown
                 const joined = parts.join( '' );
 
                 return joined.startsWith( '$' ) ? { $literal: joined } : joined;
+            }
+
+            if( parts.length >= 2 )
+            {
+                const merged: unknown[] = [];
+                let changed = false;
+
+                for( let i = 0; i < parts.length; i++ )
+                {
+                    const part = parts[ i ];
+
+                    if( part === null )
+                    {
+                        merged.push( simplified.$concat[ i ] );
+                        continue;
+                    }
+
+                    let joined = part;
+                    let runLen = 1;
+
+                    while( i + 1 < parts.length && parts[ i + 1 ] !== null )
+                    {
+                        joined += parts[ i + 1 ]!;
+                        i++;
+                        runLen++;
+                    }
+
+                    if( runLen > 1 )
+                    {
+                        changed = true;
+                        merged.push( joined.startsWith( '$' ) ? { $literal: joined } : joined );
+                    }
+                    else
+                    {
+                        merged.push( simplified.$concat[ i ] );
+                    }
+                }
+
+                if( changed )
+                {
+                    return { $concat: merged };
+                }
             }
         }
         else if(
@@ -1143,7 +1273,7 @@ export function simplifyExpression( expr: unknown ): unknown
                 {
                     if( op === '$toBool' && prim.value !== null )
                     {
-                        return Boolean( prim.value );
+                        return typeof prim.value === 'string' ? true : Boolean( prim.value );
                     }
 
                     if( op === '$toString' && prim.value !== null )
@@ -1154,10 +1284,14 @@ export function simplifyExpression( expr: unknown ): unknown
 
                     if( op === '$toInt' )
                     {
-                        if( typeof prim.value === 'number' && Number.isSafeInteger( Math.trunc( prim.value )))
+                        if( typeof prim.value === 'number' )
                         {
                             const t = Math.trunc( prim.value );
-                            return t === 0 ? 0 : t;
+
+                            if( isInt32( t ))
+                            {
+                                return t === 0 ? 0 : t;
+                            }
                         }
 
                         if( typeof prim.value === 'boolean' )
@@ -1168,7 +1302,8 @@ export function simplifyExpression( expr: unknown ): unknown
                         if( typeof prim.value === 'string' && /^-?\d+$/.test( prim.value ))
                         {
                             const parsed = Number( prim.value );
-                            if( Number.isSafeInteger( parsed ))
+
+                            if( isInt32( parsed ))
                             {
                                 return parsed === 0 ? 0 : parsed;
                             }

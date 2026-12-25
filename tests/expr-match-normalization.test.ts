@@ -599,5 +599,34 @@ describe('optimizePipeline execution parity for expr match normalization', () =>
         const results = runMockPipeline(dataset, pipeline);
         expect(results.map((d: any) => d._id)).toEqual([2]);
     });
+
+    it('gates expr-match-normalization and correlated $lookup normalization on allowedScalarFields', async () =>
+    {
+        const { optimizePipeline: prodOptimize } = await import('../src/index.js');
+        const scalarA = new Set(['a']);
+
+        expect(proveExprToNativeMatch({ $eq: ['$b', 1] }, scalarA)).toBeNull();
+        expect(proveExprToNativeMatch({ $eq: [1, '$b'] }, scalarA)).toBeNull();
+        expect(proveExprToNativeMatch({ $regexMatch: { input: '$b', regex: '^foo' } }, scalarA)).toBeNull();
+        expect(proveExprToNativeMatch({ $not: { $in: ['$b', [1, 2]] } }, scalarA)).toBeNull();
+        expect(proveExprToNativeMatch({ $eq: ['$a', 1] }, scalarA)).toEqual({ a: 1 });
+
+        const lookup = {
+            $lookup: {
+                from: 'items',
+                let: { bid: '$b' },
+                pipeline: [{ $match: { $expr: { $eq: ['$c', '$$bid'] } } }],
+                as: 'matched'
+            }
+        };
+        expect(proveCorrelatedLookupEqualityNormalization(lookup, scalarA)).toBeNull();
+        expect(proveCorrelatedLookupEqualityNormalization(lookup, new Set(['b', 'c']))).not.toBeNull();
+
+        const pass = new ExprMatchNormalizationPass(true);
+        const pipeline = [{ $match: { $expr: { $eq: ['$a', 1] } } }];
+        expect(pass.execute(pipeline, { strictFieldOrder: false, strictErrors: false })).toBe(pipeline);
+        expect(prodOptimize(pipeline)).toEqual(pipeline);
+        expect(prodOptimize(pipeline, { scalarFields: ['a'] })).toEqual([{ $match: { a: 1 } }]);
+    });
 });
 

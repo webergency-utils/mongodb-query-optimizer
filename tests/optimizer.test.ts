@@ -451,21 +451,28 @@ describe('optimizePipeline', () => {
         verifyPipelineEquivalence(data, pipeline, pipeline);
     });
 
-    it('should not push match before replaceRoot or replaceWith stages', () => {
+    it('pushes match before simple field-path replaceRoot and replaceWith stages', () => {
         const data = [
-            { user: { name: 'John' } }
+            { user: { name: 'John' } },
+            { user: { name: 'Jane' } }
         ];
         const pipelineRoot = [
             { $replaceRoot: { newRoot: '$user' } },
             { $match: { name: 'John' } }
         ];
-        verifyPipelineEquivalence(data, pipelineRoot, pipelineRoot);
+        verifyPipelineEquivalence(data, pipelineRoot, [
+            { $match: { 'user.name': 'John' } },
+            { $replaceRoot: { newRoot: '$user' } }
+        ]);
 
         const pipelineWith = [
             { $replaceWith: '$user' },
             { $match: { name: 'John' } }
         ];
-        verifyPipelineEquivalence(data, pipelineWith, pipelineWith);
+        verifyPipelineEquivalence(data, pipelineWith, [
+            { $match: { 'user.name': 'John' } },
+            { $replaceWith: '$user' }
+        ]);
     });
 
     it('should handle property renamings in project and addFields safely', () => {
@@ -509,7 +516,7 @@ describe('optimizePipeline', () => {
         expect(optimizePipeline(pipeline)).toEqual(pipeline);
     });
 
-    it('should NOT push match before $setWindowFields if it uses partition, sort, or computed field', () => {
+    it('pushes partition-only match before $setWindowFields and blocks sort or computed field matches', () => {
         const pipelinePartition = [
             {
                 $setWindowFields: {
@@ -520,7 +527,10 @@ describe('optimizePipeline', () => {
             },
             { $match: { age: { $gt: 18 } } }
         ];
-        expect(optimizePipeline(pipelinePartition)).toEqual(pipelinePartition);
+        expect(optimizePipeline(pipelinePartition)).toEqual([
+            { $match: { age: { $gt: 18 } } },
+            pipelinePartition[0]
+        ]);
 
         const pipelineSort = [
             {
@@ -1457,7 +1467,7 @@ describe('correctness regressions', () => {
             }
         ];
 
-        const optimized = optimizePipeline(pipeline);
+        const optimized = optimizePipeline(pipeline, { scalarFields: [ 'age' ] });
         expect(optimized).toEqual([
             { $match: { status: 'active' } },
             {

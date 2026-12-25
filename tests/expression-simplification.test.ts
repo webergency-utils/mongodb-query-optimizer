@@ -1168,6 +1168,73 @@ describe( 'ExpressionSimplificationPass unit and proof tests', () =>
         expect( simplifyExpression( extraPropLet )).toEqual( extraPropLet );
         expect( simplifyExpression( nonObjLet )).toEqual( nonObjLet );
     });
+
+    it( 'handles $round half-to-even, $toBool empty string, $toInt int32 bounds, arithmetic overflow/-0, and UTF-8 byte lengths', () =>
+    {
+        // Banker's rounding (round half to even)
+        expect( simplifyExpression({ $round: 2.5 })).toBe( 2 );
+        expect( simplifyExpression({ $round: 3.5 })).toBe( 4 );
+        expect( Object.is( simplifyExpression({ $round: 0.5 }), 0 )).toBe( true );
+        expect( Object.is( simplifyExpression({ $round: -0.5 }), 0 )).toBe( true );
+        expect( simplifyExpression({ $round: -1.5 })).toBe( -2 );
+        expect( simplifyExpression({ $round: 2.3 })).toBe( 2 );
+        expect( Object.is( simplifyExpression({ $round: -0.2 }), 0 )).toBe( true );
+        expect( simplifyExpression({ $round: [ 2.5, 0 ] })).toBe( 2 );
+
+        // $toBool: all strings including '' are true in MongoDB
+        expect( simplifyExpression({ $toBool: '' })).toBe( true );
+        expect( simplifyExpression({ $toBool: 0 })).toBe( false );
+
+        // $toInt: strict 32-bit signed integer range
+        expect( simplifyExpression({ $toInt: 2147483647 })).toBe( 2147483647 );
+        expect( simplifyExpression({ $toInt: 3000000000 })).toEqual({ $toInt: 3000000000 });
+        expect( simplifyExpression({ $toInt: '3000000000' })).toEqual({ $toInt: '3000000000' });
+        expect( simplifyExpression({ $toInt: '-0' })).toBe( 0 );
+
+        // $add, $multiply, $subtract overflow and -0 normalization
+        expect( simplifyExpression({ $add: [ 1e308, 1e308 ] })).toEqual({ $add: [ 1e308, 1e308 ] });
+        expect( Object.is( simplifyExpression({ $add: [ -0, -0 ] }), 0 )).toBe( true );
+        expect( simplifyExpression({ $multiply: [ 1e308, 10 ] })).toEqual({ $multiply: [ 1e308, 10 ] });
+        expect( Object.is( simplifyExpression({ $multiply: [ -1, 0 ] }), 0 )).toBe( true );
+        expect( simplifyExpression({ $subtract: [ 1e308, -1e308 ] })).toEqual({ $subtract: [ 1e308, -1e308 ] });
+        expect( Object.is( simplifyExpression({ $subtract: [ -0, 0 ] }), 0 )).toBe( true );
+
+        // Pure browser-safe UTF-8 byte length for $strLenBytes
+        expect( simplifyExpression({ $strLenBytes: 'abc' })).toBe( 3 );
+        expect( simplifyExpression({ $strLenBytes: 'é' })).toBe( 2 );
+        expect( simplifyExpression({ $strLenBytes: '€' })).toBe( 3 );
+        expect( simplifyExpression({ $strLenBytes: '😀' })).toBe( 4 );
+        expect( simplifyExpression({ $strLenBytes: '\uD800' })).toBe( 3 );
+        expect( simplifyExpression({ $strLenBytes: '\uD800a' })).toBe( 4 );
+    });
+
+    it( 'folds adjacent string literals inside $concat and prunes unreachable $switch tail branches', () =>
+    {
+        expect( simplifyExpression({ $concat: [ 'a', 'b', '$x' ] })).toEqual({ $concat: [ 'ab', '$x' ] });
+        expect( simplifyExpression({ $concat: [ '$x', 'a', 'b' ] })).toEqual({ $concat: [ '$x', 'ab' ] });
+        expect( simplifyExpression({ $concat: [ '$x', 'a', 'b', '$y', 'c', 'd' ] })).toEqual({ $concat: [ '$x', 'ab', '$y', 'cd' ] });
+        expect( simplifyExpression({ $concat: [ { $literal: '$' }, 'a', '$x' ] })).toEqual({ $concat: [ { $literal: '$a' }, '$x' ] });
+        expect( simplifyExpression({ $concat: [ 'a', '$x', 'b' ] })).toEqual({ $concat: [ 'a', '$x', 'b' ] });
+        expect( simplifyExpression({ $concat: [ '$x' ] })).toEqual({ $concat: [ '$x' ] });
+
+        expect( simplifyExpression({
+            $switch: {
+                branches: [
+                    { case: '$a', then: 1 },
+                    { case: true, then: 2 },
+                    { case: '$b', then: 3 }
+                ],
+                default: 4
+            }
+        })).toEqual({
+            $switch: {
+                branches: [
+                    { case: '$a', then: 1 }
+                ],
+                default: 2
+            }
+        });
+    });
 });
 
 

@@ -1,15 +1,18 @@
-import { hasSingleKey, isPlainObject } from '../utils.js';
-
-const singleStageEntryCache = new WeakMap<object, readonly [ string, unknown ] | null>();
-const filterConjunctsCache = new WeakMap<object, Record<string, unknown>[]>();
+import { getActiveSession } from '../session.js';
+import { hasSingleKey, isEqual, isPlainObject } from '../utils.js';
 
 export function getSingleStageEntry( stage: unknown ): readonly [ string, unknown ] | null
 {
     if( !isPlainObject( stage )){ return null }
 
-    const cached = singleStageEntryCache.get( stage );
+    const cache = getActiveSession()?.singleStageEntry;
 
-    if( cached !== undefined ){ return cached }
+    if( cache !== undefined )
+    {
+        const cached = cache.get( stage );
+
+        if( cached !== undefined ){ return cached }
+    }
 
     let singleKey: string | undefined;
 
@@ -17,7 +20,7 @@ export function getSingleStageEntry( stage: unknown ): readonly [ string, unknow
     {
         if( singleKey !== undefined )
         {
-            singleStageEntryCache.set( stage, null );
+            cache?.set( stage, null );
 
             return null;
         }
@@ -27,13 +30,13 @@ export function getSingleStageEntry( stage: unknown ): readonly [ string, unknow
 
     if( singleKey === undefined )
     {
-        singleStageEntryCache.set( stage, null );
+        cache?.set( stage, null );
 
         return null;
     }
 
     const entry = [ singleKey, ( stage as Record<string, unknown> )[ singleKey ] ] as const;
-    singleStageEntryCache.set( stage, entry );
+    cache?.set( stage, entry );
 
     return entry;
 }
@@ -62,17 +65,21 @@ export function isSingleKeyStage( stage: unknown, op: string ): boolean
 
 export function decomposeFilterIntoConjuncts( filter: Record<string, unknown> ): Record<string, unknown>[]
 {
-    const cached = filterConjunctsCache.get( filter );
+    const cache = getActiveSession()?.filterConjuncts;
 
-    if( cached !== undefined )
+    if( cache !== undefined )
     {
-        return [ ...cached ];
+        const cached = cache.get( filter );
+
+        if( cached !== undefined )
+        {
+            return [ ...cached ];
+        }
     }
 
     if( !( '$and' in filter ) && hasSingleKey( filter ))
     {
-        const single = [ filter ];
-        filterConjunctsCache.set( filter, single );
+        cache?.set( filter, [ filter ] );
 
         return [ filter ];
     }
@@ -112,7 +119,7 @@ export function decomposeFilterIntoConjuncts( filter: Record<string, unknown> ):
         }
     }
 
-    filterConjunctsCache.set( filter, conjuncts );
+    cache?.set( filter, conjuncts );
 
     return [ ...conjuncts ];
 }
@@ -154,4 +161,69 @@ export function combineConjuncts( conjuncts: readonly Record<string, unknown>[] 
     }
 
     return { $and: conjuncts.map(( conjunct ) => ({ ...conjunct })) };
+}
+
+function matchCoversPrefilter(
+    matchSpec   : Record<string, unknown>,
+    prefilter   : Record<string, unknown>
+): boolean
+{
+    if( isEqual( matchSpec, prefilter ))
+    {
+        return true;
+    }
+
+    const prefilterEntries = Object.entries( prefilter );
+
+    if(
+        prefilterEntries.length > 0
+        && prefilterEntries.every(
+            ([ key, val ]) =>
+                !key.startsWith( '$' )
+                && key in matchSpec
+                && isEqual( matchSpec[ key ], val )
+        )
+    )
+    {
+        return true;
+    }
+
+    if( Array.isArray( matchSpec.$and ))
+    {
+        return matchSpec.$and.some(
+            ( clause ) => isPlainObject( clause ) && matchCoversPrefilter( clause, prefilter )
+        );
+    }
+
+    return false;
+}
+
+export function hasPrecedingPrefilter(
+    result      : readonly unknown[],
+    prefilter   : Record<string, unknown>
+): boolean
+{
+    for( let i = result.length - 1; i >= 0; i-- )
+    {
+        const candidate = result[ i ];
+
+        if( isMatchStage( candidate ))
+        {
+            if( matchCoversPrefilter( candidate.$match, prefilter ))
+            {
+                return true;
+            }
+
+            continue;
+        }
+
+        if( isSingleKeyStage( candidate, '$project' ))
+        {
+            continue;
+        }
+
+        break;
+    }
+
+    return false;
 }

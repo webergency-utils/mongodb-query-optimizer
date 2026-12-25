@@ -73,7 +73,7 @@ yarn add @webergency-utils/mongodb-query-optimizer
 bun add @webergency-utils/mongodb-query-optimizer
 ```
 
-This library has **zero runtime dependencies** (`dependencies: {}`) and works out of the box in Node.js (>= 18) and modern browser runtimes.
+This library has **zero runtime dependencies** (`dependencies: {}`) and works out of the box in Node.js (>= 20) and modern browser runtimes.
 
 ## Architecture & Internals
 
@@ -106,7 +106,8 @@ The optimizer evaluates queries and aggregation pipelines purely as Abstract Syn
 ```
 
 ### Active Pipeline Transformations (Production Registry)
-1. `adjacent-match-merging`: Fuses consecutive `$match` stages into `$and` conjunctions while strictly preserving multikey array semantics.
+1. `expr-match-normalization`: Rewrites safe `$expr` comparisons and correlated `$lookup` equalities into index-usable native `$match` / `localField`+`foreignField` lookups when target fields are explicitly declared in `options.scalarFields`.
+2. `adjacent-match-merging`: Fuses consecutive `$match` stages into `$and` conjunctions while strictly preserving multikey array semantics.
 2. `filter-optimization`: Recursively applies provably safe boolean filter normalization rules (`flatten-conjunctions`, `flatten-disjunctions`, `deduplicate-conjunctions`, `simplify-conjunction-identities`, `simplify-disjunction-identities`), numeric and `Date` interval bound tightening, `$not` normalization over `$in`/`$nin`/`$eq`/`$ne`, set-difference and equality-negation algebra (`$in`/`$eq` vs `$nin`/`$ne`), contradiction detection, `$nin` array deduplication, and elimination of no-op `{ $match: {} }` stages.
 3. `add-field-pushdown`: Decomposes `$addFields`/`$set` and safely pushes sort/match-dependent expressions across `$lookup`, `$unset`, and intermediate disjoint `$addFields`/`$set` or exclusion `$project` stages.
 4. `top-k-pushdown`: Advances `$sort` and `$limit` slices ahead of 1:1 compute and lookup stages (including stepping across simple and computed sort-key-preserving `$project` stages and deterministic shadow-field hoisting from `$addFields`, `$set`, and computed `$project` stages) while respecting error guards.
@@ -180,6 +181,7 @@ Optimizes an array of MongoDB aggregation pipeline stages with formal equivalenc
 - `options` (`OptimizerOptions`, optional): Configuration options controlling strictness:
   - `strictFieldOrder` (`boolean`, default: `false`): When `true`, preserves exact byte-for-byte BSON document key order.
   - `strictErrors` (`boolean`, default: `false`): When `true`, preserves runtime error occurrence and evaluation timing. Note: pipelines containing write stages (`$out`, `$merge`) automatically elevate to `strictErrors: true`.
+  - `scalarFields` (`readonly string[]`, optional): Field paths guaranteed to hold non-array scalar values (never arrays). Enables sound `$expr` → native `$match` normalization, scalar interval contradictions/collapse, `$in` range pruning, and `$bucket` postfilter elimination with `default`.
 
 #### Returns
 - `T[]`: A new root aggregation pipeline array (`output !== pipeline`). The original input is never mutated, and unmodified stages, nested sub-filters, large operator arrays (`> 64` items), and BSON leaf values are shared by reference (`===`) via copy-on-write.
@@ -233,18 +235,39 @@ const optimized = optimizeFilter(filter);
 
 ---
 
+### `optimizePipelineWithReport<T = any>(pipeline: any[], options?: OptimizerOptions): PipelineOptimizationReport<T>`
+
+Same optimization engine as `optimizePipeline`, returning `{ pipeline, changed, sweeps, passesApplied, trace, hitBudgetLimit }` for diagnostics and observability.
+
+---
+
+### `optimizeFilterWithReport<T = any>(filter: any, options?: OptimizerOptions): FilterOptimizationReport<T>`
+
+Same normalization engine as `optimizeFilter`, returning `{ filter, changed, sweeps, rulesApplied, hitBudgetLimit }`.
+
+---
+
 ### `toAbstractQuery(query: unknown, options?: ToAbstractQueryOptions): string`
 
-Generates a canonical, whitespace-free abstract query shape for query classification, caching, and execution fingerprinting.
+Generates a canonical, whitespace-free abstract query shape for query classification, caching, and execution fingerprinting (cycle-safe via `<circular>`, deterministic code-unit sorting).
 
 Replaces literal runtime data with unquoted type placeholders (`<string>`, `<number>`, `<boolean>`, `<Date>`, `<ObjectId>`, `<RegExp>`, `<Binary>`, `<Timestamp>`, `<MinKey>`, `<MaxKey>`), collapses literal arrays into sorted unique type sets, deterministically sorts object keys and commutative logical operator branches (`$or`, `$and`, `$nor`), while preserving variable names (`as`, `$$`), schema field paths (`$unset`, `$getField`), positional indexes (`$arrayElemAt`, `$slice`, `$range`), sort directions (`1`, `-1`), projection flags (`1`, `0`, `true`, `false`), and limit counts (`$limit`, `$skip`, `n`).
 
 #### Parameters
 - `query` (`unknown`, required): A MongoDB filter document or aggregation pipeline array.
-- `options` (`ToAbstractQueryOptions`, optional): Configuration options (reserved for future extensions).
+- `options` (`ToAbstractQueryOptions`, optional):
+  - `preserveCollectionNames` (`boolean`, default: `false`): Keep `from` (`$lookup`/`$graphLookup`) and `coll` (`$unionWith`) strings verbatim.
+  - `preserveRegexFlags` (`boolean`, default: `false`): Emit `<RegExp:flags>` when regex flags are non-empty.
+  - `bucketInCardinality` (`boolean`, default: `false`): Append `(0)`, `(1)`, or `(n)` suffix to `$in`/`$nin` array shapes.
 
 #### Returns
 - `string`: A deterministic, whitespace-free canonical JSON-like shape string.
+
+---
+
+### `hashAbstractQuery(queryOrShape: unknown, options?: ToAbstractQueryOptions): string`
+
+Computes a deterministic, zero-dependency 64-bit hex fingerprint (16 lowercase hex chars, Node.js & browser safe) for a query or precomputed abstract query shape string.
 
 #### Code Example
 ```typescript

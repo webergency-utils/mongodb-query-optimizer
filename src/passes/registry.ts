@@ -2,6 +2,7 @@ import { isFilterContradiction } from '../analyzer/filters';
 import { analyzeStage } from '../analyzer/semantics';
 import { withCandidateFilterRuleProfile } from '../filter-rule-registry';
 import { GuaranteeContext, OptimizerOptions, resolvePipelineGuarantees } from '../guarantees';
+import { withOptimizationSession } from '../session.js';
 import { containsValue, hasCycle, isEqual, isPlainObject } from '../utils';
 import { isStageProvenErrorFree } from './guarantee-guards';
 import { getSingleStageEntry } from './helpers';
@@ -72,6 +73,7 @@ export type PipelineTransformationId =
     typeof registeredPipelineTransformationIds[number];
 
 const activePipelineTransformationIds: readonly PipelineTransformationId[] = Object.freeze([
+    'expr-match-normalization',
     'filter-optimization',
     'adjacent-match-merging',
     'group-filter-pushdown',
@@ -244,9 +246,18 @@ function getPassStageMask( pass: PipelinePass ): number
     return mask;
 }
 
-function collectStageMask( pipeline: readonly any[] ): number
+interface StageStats
+{
+    readonly mask           : number
+    readonly matchCount     : number
+    readonly matchAfterZero : boolean
+}
+
+function collectStageStats( pipeline: readonly any[] ): StageStats
 {
     let mask = 0;
+    let matchCount = 0;
+    let matchAfterZero = false;
 
     for( let i = 0; i < pipeline.length; i++ )
     {
@@ -259,12 +270,62 @@ function collectStageMask( pipeline: readonly any[] ): number
                 if( key.startsWith( '$' ))
                 {
                     mask |= STAGE_TYPE_BITS[ key ] ?? STAGE_UNKNOWN_BIT;
+
+                    if( key === '$match' )
+                    {
+                        matchCount++;
+
+                        if( i > 0 ){ matchAfterZero = true }
+                    }
                 }
             }
         }
     }
 
-    return mask;
+    return { mask, matchCount, matchAfterZero };
+}
+
+const MATCH_BIT = STAGE_TYPE_BITS.$match!;
+const PROJECT_OR_UNSET_BITS = STAGE_TYPE_BITS.$project! | STAGE_TYPE_BITS.$unset!;
+const LIMIT_OR_SKIP_BITS = STAGE_TYPE_BITS.$limit! | STAGE_TYPE_BITS.$skip!;
+const GROUP_MATCH_BITS = STAGE_TYPE_BITS.$group! | MATCH_BIT;
+const BUCKET_MATCH_BITS = STAGE_TYPE_BITS.$bucket! | MATCH_BIT;
+const UNWIND_MATCH_BITS = STAGE_TYPE_BITS.$unwind! | MATCH_BIT;
+const GROUP_SORT_BITS = STAGE_TYPE_BITS.$group! | STAGE_TYPE_BITS.$sort!;
+
+function canSkipPassByStageStats(
+    pass    : PipelinePass,
+    passes  : readonly PipelinePass[],
+    stats   : StageStats,
+    context : GuaranteeContext
+): boolean
+{
+    const { mask, matchCount, matchAfterZero } = stats;
+
+    switch( pass.name )
+    {
+        case 'expr-match-normalization':
+            return passes === activePipelinePasses && ( context.scalarFields?.size ?? 0 ) === 0;
+        case 'group-filter-pushdown':
+            return ( mask & GROUP_MATCH_BITS ) !== GROUP_MATCH_BITS;
+        case 'bucket-filter-pushdown':
+            return ( mask & BUCKET_MATCH_BITS ) !== BUCKET_MATCH_BITS;
+        case 'unwind-prefilter':
+            return ( mask & UNWIND_MATCH_BITS ) !== UNWIND_MATCH_BITS;
+        case 'sort-project-commute':
+            return ( mask & STAGE_TYPE_BITS.$sort! ) === 0 || ( mask & PROJECT_OR_UNSET_BITS ) === 0;
+        case 'top-k-pushdown':
+            return ( mask & STAGE_TYPE_BITS.$sort! ) === 0 || ( mask & LIMIT_OR_SKIP_BITS ) === 0;
+        case 'sort-by-count-simplification':
+            return ( mask & STAGE_TYPE_BITS.$sortByCount! ) === 0 && ( mask & GROUP_SORT_BITS ) !== GROUP_SORT_BITS;
+        case 'adjacent-match-merging':
+            return matchCount < 2;
+        case 'match-pushdown':
+        case 'heuristic-match-pushdown':
+            return !matchAfterZero;
+        default:
+            return false;
+    }
 }
 
 function pipelinesShallowEqual( a: readonly any[], b: readonly any[] ): boolean
@@ -280,6 +341,23 @@ function pipelinesShallowEqual( a: readonly any[], b: readonly any[] ): boolean
     return true;
 }
 
+export interface PassTraceEntry
+{
+    readonly sweep      : number
+    readonly passName   : string
+    readonly changed    : boolean
+}
+
+export interface PipelineOptimizationReport<T = any>
+{
+    readonly pipeline       : T[]
+    readonly changed        : boolean
+    readonly sweeps         : number
+    readonly passesApplied  : readonly string[]
+    readonly trace          : readonly PassTraceEntry[]
+    readonly hitBudgetLimit : boolean
+}
+
 interface SweepResult
 {
     readonly pipeline  : any[];
@@ -287,44 +365,28 @@ interface SweepResult
     readonly converged : boolean;
 }
 
-const convergedSubpipelinesByContext = new WeakMap<GuaranteeContext, WeakSet<readonly any[]>>();
-
-function getConvergedSubpipelineSet( context: GuaranteeContext ): WeakSet<readonly any[]>
-{
-    let set = convergedSubpipelinesByContext.get( context );
-
-    if( set === undefined )
-    {
-        set = new WeakSet<readonly any[]>();
-        convergedSubpipelinesByContext.set( context, set );
-    }
-
-    return set;
-}
-
 function sweepChildSubpipeline(
-    subpipeline : any[],
-    passes      : readonly PipelinePass[],
-    context     : GuaranteeContext
+    subpipeline           : any[],
+    passes                : readonly PipelinePass[],
+    context               : GuaranteeContext,
+    convergedSubpipelines : WeakSet<readonly any[]>
 ): any[]
 {
-    const convergedSet = passes === activePipelinePasses
-        ? getConvergedSubpipelineSet( context )
-        : undefined;
-
-    if( convergedSet !== undefined && convergedSet.has( subpipeline ))
+    if( convergedSubpipelines.has( subpipeline ))
     {
         return subpipeline;
     }
 
-    const sweepResult = applyGlobalSweepWithDirty( subpipeline, passes, context );
+    const sweepResult = applyGlobalSweepWithDirty(
+        subpipeline,
+        passes,
+        context,
+        convergedSubpipelines
+    );
 
     if( !sweepResult.modified || pipelinesShallowEqual( sweepResult.pipeline, subpipeline ))
     {
-        if( convergedSet !== undefined )
-        {
-            convergedSet.add( subpipeline );
-        }
+        convergedSubpipelines.add( subpipeline );
 
         return subpipeline;
     }
@@ -333,9 +395,10 @@ function sweepChildSubpipeline(
 }
 
 function optimizeStageChildrenForSweep(
-    stage   : any,
-    passes  : readonly PipelinePass[],
-    context : GuaranteeContext
+    stage                 : any,
+    passes                : readonly PipelinePass[],
+    context               : GuaranteeContext,
+    convergedSubpipelines : WeakSet<readonly any[]>
 ): any
 {
     if( !isPlainObject( stage ))
@@ -360,7 +423,7 @@ function optimizeStageChildrenForSweep(
         {
             if( Array.isArray( subpipeline ))
             {
-                const optimizedSub = sweepChildSubpipeline( subpipeline, passes, context );
+                const optimizedSub = sweepChildSubpipeline( subpipeline, passes, context, convergedSubpipelines );
 
                 if( optimizedSub !== subpipeline )
                 {
@@ -393,7 +456,7 @@ function optimizeStageChildrenForSweep(
         && Array.isArray( lookup.pipeline )
     )
     {
-        const optimizedLookupPipeline = sweepChildSubpipeline( lookup.pipeline, passes, context );
+        const optimizedLookupPipeline = sweepChildSubpipeline( lookup.pipeline, passes, context, convergedSubpipelines );
 
         if( optimizedLookupPipeline !== lookup.pipeline )
         {
@@ -416,7 +479,7 @@ function optimizeStageChildrenForSweep(
         && Array.isArray( unionWith.pipeline )
     )
     {
-        const optimizedUnionPipeline = sweepChildSubpipeline( unionWith.pipeline, passes, context );
+        const optimizedUnionPipeline = sweepChildSubpipeline( unionWith.pipeline, passes, context, convergedSubpipelines );
 
         if( optimizedUnionPipeline !== unionWith.pipeline )
         {
@@ -434,9 +497,13 @@ function optimizeStageChildrenForSweep(
 }
 
 function applyGlobalSweepWithDirty(
-    pipeline : any[],
-    passes   : readonly PipelinePass[],
-    context  : GuaranteeContext
+    pipeline              : any[],
+    passes                : readonly PipelinePass[],
+    context               : GuaranteeContext,
+    convergedSubpipelines : WeakSet<readonly any[]>,
+    trace?                : PassTraceEntry[],
+    sweepNumber           = 0,
+    passesApplied?        : Set<string>
 ): SweepResult
 {
     let modified = false;
@@ -446,7 +513,7 @@ function applyGlobalSweepWithDirty(
     for( let i = 0; i < pipeline.length; i++ )
     {
         const origStage = pipeline[ i ];
-        const optStage = optimizeStageChildrenForSweep( origStage, passes, context );
+        const optStage = optimizeStageChildrenForSweep( origStage, passes, context, convergedSubpipelines );
 
         if( optStage !== origStage )
         {
@@ -461,31 +528,39 @@ function applyGlobalSweepWithDirty(
         }
     }
 
-    let stageMask = collectStageMask( current );
+    let stats = collectStageStats( current );
+    let stageMask = stats.mask;
 
     for( let pIdx = 0; pIdx < passes.length; pIdx++ )
     {
         const pass = passes[ pIdx ]!;
         const passMask = getPassStageMask( pass );
 
-        if( passMask !== 0 && ( stageMask & passMask ) === 0 )
+        if(
+            ( passMask !== 0 && ( stageMask & passMask ) === 0 )
+            || canSkipPassByStageStats( pass, passes, stats, context )
+        )
         {
             continue;
         }
 
         const next = pass.execute( current, context );
+        const passChanged = !pipelinesShallowEqual( current, next );
 
-        if( !pipelinesShallowEqual( current, next ))
+        if( passChanged )
         {
             modified = true;
+            passesApplied?.add( pass.name );
+            trace?.push({ sweep: sweepNumber, passName: pass.name, changed: true });
 
-            if( pIdx > 0 || pass.name !== 'filter-optimization' )
+            if( pass.name !== 'filter-optimization' )
             {
                 nonFilterModified = true;
             }
 
             current = next;
-            stageMask = collectStageMask( current );
+            stats = collectStageStats( current );
+            stageMask = stats.mask;
         }
     }
 
@@ -631,6 +706,110 @@ function isDeadUnionWithStage( stage: any, context: GuaranteeContext ): boolean
  * The package root intentionally does not export it. Options are resolved once here,
  * so a top-level `$out` or `$merge` forces strict errors for every level.
  */
+function optimizePipelineWithPassesDetailed(
+    pipeline    : any,
+    passes      : readonly PipelinePass[],
+    sweepBudget = DEFAULT_GLOBAL_SWEEP_BUDGET,
+    options?    : OptimizerOptions,
+    collectTrace = false
+): { pipeline: any; sweeps: number; passesApplied: string[]; trace: PassTraceEntry[]; hitBudgetLimit: boolean }
+{
+    return withOptimizationSession(() =>
+    {
+        if( !Array.isArray( pipeline ) || hasCycle( pipeline ))
+        {
+            return { pipeline, sweeps: 0, passesApplied: [], trace: [], hitBudgetLimit: false };
+        }
+
+        const currentInitial = [ ...pipeline ];
+
+        if( passes.length === 0 || !Number.isSafeInteger( sweepBudget ) || sweepBudget <= 0 )
+        {
+            return { pipeline: currentInitial, sweeps: 0, passesApplied: [], trace: [], hitBudgetLimit: false };
+        }
+
+        let current: any[] = currentInitial;
+        const convergedSubpipelines = new WeakSet<readonly any[]>();
+        const trace: PassTraceEntry[] = [];
+        const passesApplied = new Set<string>();
+
+        try
+        {
+            const context = resolvePipelineGuarantees( pipeline, options );
+            const history: any[][] = [ current ];
+
+            for( let sweep = 0; sweep < sweepBudget; sweep++ )
+            {
+                const sweepResult = applyGlobalSweepWithDirty(
+                    current,
+                    passes,
+                    context,
+                    convergedSubpipelines,
+                    collectTrace ? trace : undefined,
+                    sweep + 1,
+                    collectTrace ? passesApplied : undefined
+                );
+
+                if( !sweepResult.modified || ( sweepResult.converged && sweep + 1 < sweepBudget ))
+                {
+                    return {
+                        pipeline       : sweepResult.pipeline,
+                        sweeps         : sweep + 1,
+                        passesApplied  : Array.from( passesApplied ),
+                        trace,
+                        hitBudgetLimit : false
+                    };
+                }
+
+                const next = sweepResult.pipeline;
+
+                if( isEqual( current, next ))
+                {
+                    return {
+                        pipeline       : next,
+                        sweeps         : sweep + 1,
+                        passesApplied  : Array.from( passesApplied ),
+                        trace,
+                        hitBudgetLimit : false
+                    };
+                }
+
+                if( sweep > 0 && containsValue( history, next ))
+                {
+                    return {
+                        pipeline       : [ ...pipeline ],
+                        sweeps         : sweep + 1,
+                        passesApplied  : Array.from( passesApplied ),
+                        trace,
+                        hitBudgetLimit : false
+                    };
+                }
+
+                history.push( next );
+                current = next;
+            }
+
+            return {
+                pipeline       : [ ...pipeline ],
+                sweeps         : sweepBudget,
+                passesApplied  : Array.from( passesApplied ),
+                trace,
+                hitBudgetLimit : true
+            };
+        }
+        catch
+        {
+            return {
+                pipeline       : [ ...pipeline ],
+                sweeps         : 0,
+                passesApplied  : [],
+                trace          : [],
+                hitBudgetLimit : false
+            };
+        }
+    });
+}
+
 export function optimizePipelineWithPasses(
     pipeline    : any,
     passes      : readonly PipelinePass[],
@@ -638,69 +817,15 @@ export function optimizePipelineWithPasses(
     options?    : OptimizerOptions
 ): any
 {
-    if( !Array.isArray( pipeline ) || hasCycle( pipeline ))
-    {
-        return pipeline;
-    }
-
-    const currentInitial = [ ...pipeline ];
-
-    if( passes.length === 0 )
-    {
-        return currentInitial;
-    }
-
-    if( !Number.isSafeInteger( sweepBudget ) || sweepBudget <= 0 )
-    {
-        return currentInitial;
-    }
-
-    let current: any[] = currentInitial;
-
-    try
-    {
-        const context = resolvePipelineGuarantees( pipeline, options );
-        const history: any[][] = [ current ];
-
-        for( let sweep = 0; sweep < sweepBudget; sweep++ )
-        {
-            const sweepResult = applyGlobalSweepWithDirty(
-                current,
-                passes,
-                context
-            );
-
-            if( !sweepResult.modified || ( sweepResult.converged && sweep + 1 < sweepBudget ))
-            {
-                return sweepResult.pipeline;
-            }
-
-            const next = sweepResult.pipeline;
-
-            if( isEqual( current, next ))
-            {
-                return next;
-            }
-
-            if( sweep > 0 && containsValue( history, next ))
-            {
-                return [ ...pipeline ];
-            }
-
-            history.push( next );
-            current = next;
-        }
-
-        return [ ...pipeline ];
-    }
-    catch
-    {
-        return [ ...pipeline ];
-    }
+    return optimizePipelineWithPassesDetailed( pipeline, passes, sweepBudget, options, false ).pipeline;
 }
 
 const activePipelinePasses: readonly PipelinePass[] = Object.freeze(
-    resolveCandidatePasses( activePipelineTransformationIds )
+    activePipelineTransformationIds.map(( id ) =>
+        id === 'expr-match-normalization'
+            ? new ExprMatchNormalizationPass( true )
+            : candidatePipelineTransformationRegistry[ id ]()
+    )
 );
 
 const defaultCandidatePipelinePasses: readonly PipelinePass[] = Object.freeze(
@@ -715,6 +840,60 @@ export function optimizePipelineWithProductionRegistry( pipeline: any, options?:
         DEFAULT_GLOBAL_SWEEP_BUDGET,
         options
     );
+}
+
+/**
+ * Optimizes an aggregation pipeline and returns a diagnostic report listing
+ * the sweep count, passes applied, per-sweep trace entries, and whether the
+ * result changed.
+ */
+export function optimizePipelineWithReport<T = any>(
+    pipeline : any[],
+    options? : OptimizerOptions
+): PipelineOptimizationReport<T>
+{
+    try
+    {
+        if( !Array.isArray( pipeline ))
+        {
+            return {
+                pipeline       : pipeline as unknown as T[],
+                changed        : false,
+                sweeps         : 0,
+                passesApplied  : [],
+                trace          : [],
+                hitBudgetLimit : false
+            };
+        }
+
+        const detailed = optimizePipelineWithPassesDetailed(
+            pipeline,
+            activePipelinePasses,
+            DEFAULT_GLOBAL_SWEEP_BUDGET,
+            options,
+            true
+        );
+
+        return {
+            pipeline       : detailed.pipeline as T[],
+            changed        : !isEqual( detailed.pipeline, pipeline ),
+            sweeps         : detailed.sweeps,
+            passesApplied  : detailed.passesApplied,
+            trace          : detailed.trace,
+            hitBudgetLimit : detailed.hitBudgetLimit
+        };
+    }
+    catch
+    {
+        return {
+            pipeline       : pipeline as T[],
+            changed        : false,
+            sweeps         : 0,
+            passesApplied  : [],
+            trace          : [],
+            hitBudgetLimit : false
+        };
+    }
 }
 
 /**

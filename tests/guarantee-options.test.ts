@@ -42,7 +42,9 @@ describe( 'guarantee options resolution', () =>
     {
         expect( resolvePipelineGuarantees([])).toBe( DEFAULT_GUARANTEE_CONTEXT );
         expect( resolvePipelineGuarantees( [], {} )).toBe( DEFAULT_GUARANTEE_CONTEXT );
-        expect( DEFAULT_GUARANTEE_CONTEXT ).toEqual({ strictFieldOrder: false, strictErrors: false });
+        expect( DEFAULT_GUARANTEE_CONTEXT.strictFieldOrder ).toBe( false );
+        expect( DEFAULT_GUARANTEE_CONTEXT.strictErrors ).toBe( false );
+        expect( DEFAULT_GUARANTEE_CONTEXT.scalarFields?.size ).toBe( 0 );
         expect( Object.isFrozen( DEFAULT_GUARANTEE_CONTEXT )).toBe( true );
     });
 
@@ -50,10 +52,11 @@ describe( 'guarantee options resolution', () =>
     {
         const both = resolvePipelineGuarantees( [], { strictFieldOrder: true, strictErrors: true });
 
-        expect( both ).toEqual({ strictFieldOrder: true, strictErrors: true });
+        expect( both.strictFieldOrder ).toBe( true );
+        expect( both.strictErrors ).toBe( true );
         expect( Object.isFrozen( both )).toBe( true );
-        expect( resolvePipelineGuarantees( [], { strictFieldOrder: true })).toEqual({ strictFieldOrder: true, strictErrors: false });
-        expect( resolvePipelineGuarantees( [], { strictErrors: true })).toEqual({ strictFieldOrder: false, strictErrors: true });
+        expect( resolvePipelineGuarantees( [], { strictFieldOrder: true })).toMatchObject({ strictFieldOrder: true, strictErrors: false });
+        expect( resolvePipelineGuarantees( [], { strictErrors: true })).toMatchObject({ strictFieldOrder: false, strictErrors: true });
     });
 
     it( 'forces strict errors for top-level $merge and $out even when the caller disables it', () =>
@@ -61,9 +64,9 @@ describe( 'guarantee options resolution', () =>
         const merge = [ { $match: { a: 1 } }, { $merge: { into: 'target' } } ];
         const out = [ { $match: { a: 1 } }, { $out: 'target' } ];
 
-        expect( resolvePipelineGuarantees( merge, { strictErrors: false })).toEqual({ strictFieldOrder: false, strictErrors: true });
-        expect( resolvePipelineGuarantees( out )).toEqual({ strictFieldOrder: false, strictErrors: true });
-        expect( resolvePipelineGuarantees( out, { strictFieldOrder: true })).toEqual({ strictFieldOrder: true, strictErrors: true });
+        expect( resolvePipelineGuarantees( merge, { strictErrors: false })).toMatchObject({ strictFieldOrder: false, strictErrors: true });
+        expect( resolvePipelineGuarantees( out )).toMatchObject({ strictFieldOrder: false, strictErrors: true });
+        expect( resolvePipelineGuarantees( out, { strictFieldOrder: true })).toMatchObject({ strictFieldOrder: true, strictErrors: true });
     });
 
     it( 'inspects only the top level for write stages', () =>
@@ -80,7 +83,15 @@ describe( 'guarantee options resolution', () =>
     {
         expect( resolveFilterGuarantees()).toBe( DEFAULT_GUARANTEE_CONTEXT );
         expect( resolveFilterGuarantees({ strictFieldOrder: true })).toBe( DEFAULT_GUARANTEE_CONTEXT );
-        expect( resolveFilterGuarantees({ strictErrors: true })).toEqual({ strictFieldOrder: false, strictErrors: true });
+        expect( resolveFilterGuarantees({ strictErrors: true })).toMatchObject({ strictFieldOrder: false, strictErrors: true });
+    });
+
+    it( 'normalizes scalarFields and reuses DEFAULT_GUARANTEE_CONTEXT when empty', () =>
+    {
+        expect( resolveFilterGuarantees({ scalarFields: [] })).toBe( DEFAULT_GUARANTEE_CONTEXT );
+        expect( resolveFilterGuarantees({ scalarFields: [ '' ] })).toBe( DEFAULT_GUARANTEE_CONTEXT );
+        const resolved = resolvePipelineGuarantees( [], { scalarFields: [ 'a', '', 'b', 'a' ] });
+        expect( resolved.scalarFields ).toEqual( new Set([ 'a', 'b' ]) );
     });
 });
 
@@ -97,7 +108,7 @@ describe( 'guarantee context plumbing', () =>
     {
         const seen = recordContexts( [ { $match: { a: 1 } } ], { strictFieldOrder: true, strictErrors: false });
 
-        expect( seen[ 0 ].context ).toEqual({ strictFieldOrder: true, strictErrors: false });
+        expect( seen[ 0 ].context ).toMatchObject({ strictFieldOrder: true, strictErrors: false });
     });
 
     it( 'covers AE6: a $merge pipeline delivers strictErrors even when the caller passes false', () =>
@@ -124,7 +135,7 @@ describe( 'guarantee context plumbing', () =>
         const levels = seen.map(( entry ) => entry.stages.join( ',' ));
 
         expect( contexts.size ).toBe( 1 );
-        expect([ ...contexts ][ 0 ]).toEqual({ strictFieldOrder: true, strictErrors: true });
+        expect([ ...contexts ][ 0 ]).toMatchObject({ strictFieldOrder: true, strictErrors: true });
         expect( levels ).toEqual( expect.arrayContaining([ '$limit', '$skip', '$count', '$sample' ]));
     });
 

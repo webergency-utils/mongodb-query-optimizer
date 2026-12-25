@@ -823,19 +823,26 @@ describe('filter-bearing pipelines', () =>
 
     it('simplifies interval bounds via subsumption tightening and detects contradictions', () =>
     {
+        const ageOpts = { scalarFields: [ 'age' ] };
+
+        expect(optimizeFilter({ age: { $gt: 50, $lt: 30 } }, ageOpts)).toEqual({
+            age: { $in: [] },
+        });
+
+        // Multikey-unsafe cross-bound contradiction is preserved without scalarFields
         expect(optimizeFilter({ age: { $gt: 50, $lt: 30 } })).toEqual({
+            age: { $gt: 50, $lt: 30 },
+        });
+
+        expect(optimizeFilter({ age: { $gt: 30, $lt: 30 } }, ageOpts)).toEqual({
             age: { $in: [] },
         });
 
-        expect(optimizeFilter({ age: { $gt: 30, $lt: 30 } })).toEqual({
+        expect(optimizeFilter({ age: { $gte: 50, $lte: 30 } }, ageOpts)).toEqual({
             age: { $in: [] },
         });
 
-        expect(optimizeFilter({ age: { $gte: 50, $lte: 30 } })).toEqual({
-            age: { $in: [] },
-        });
-
-        expect(optimizeFilter({ age: { $gte: 30, $lte: 30 } })).toEqual({
+        expect(optimizeFilter({ age: { $gte: 30, $lte: 30 } }, ageOpts)).toEqual({
             age: 30,
         });
 
@@ -867,15 +874,15 @@ describe('filter-bearing pipelines', () =>
             age: 25,
         });
 
-        expect(optimizeFilter({ age: { $eq: 5, $gt: 10 } })).toEqual({
+        expect(optimizeFilter({ age: { $eq: 5, $gt: 10 } }, ageOpts)).toEqual({
             age: { $in: [] },
         });
 
-        expect(optimizeFilter({ age: { $eq: 55, $lt: 30 } })).toEqual({
+        expect(optimizeFilter({ age: { $eq: 55, $lt: 30 } }, ageOpts)).toEqual({
             age: { $in: [] },
         });
 
-        expect(optimizeFilter({ age: { $gt: 'a', $lt: 'z' } })).toEqual({
+        expect(optimizeFilter({ age: { $gt: 'a', $lt: 'z' } }, ageOpts)).toEqual({
             age: { $gt: 'a', $lt: 'z' },
         });
 
@@ -884,7 +891,7 @@ describe('filter-bearing pipelines', () =>
                 { age: { $gt: 50, $lt: 30 } },
                 { name: 'Alice' },
             ],
-        })).toEqual({
+        }, ageOpts)).toEqual({
             age: { $in: [] },
         });
 
@@ -893,7 +900,7 @@ describe('filter-bearing pipelines', () =>
                 { age: { $gt: 50, $lt: 30 } },
                 { name: 'Alice' },
             ],
-        })).toEqual({
+        }, ageOpts)).toEqual({
             name: 'Alice',
         });
     });
@@ -906,7 +913,7 @@ describe('filter-bearing pipelines', () =>
             { $project: { name: 1 } },
         ];
 
-        expect(optimizePipeline(pipeline)).toEqual([
+        expect(optimizePipeline(pipeline, { scalarFields: [ 'age' ] })).toEqual([
             { $match: { age: { $in: [] } } },
         ]);
     });
@@ -916,6 +923,7 @@ describe('filter-bearing pipelines', () =>
         const d1 = new Date('2025-01-01T00:00:00.000Z');
         const d2 = new Date('2025-06-01T00:00:00.000Z');
         const d3 = new Date('2025-12-01T00:00:00.000Z');
+        const dateOpts = { scalarFields: [ 'createdAt' ] };
 
         // Tightens redundant Date lower bound
         expect(optimizeFilter({ createdAt: { $gt: d1, $gte: d2 } })).toEqual({
@@ -923,12 +931,12 @@ describe('filter-bearing pipelines', () =>
         });
 
         // Detects contradictory Date bounds
-        expect(optimizeFilter({ createdAt: { $gt: d3, $lt: d1 } })).toEqual({
+        expect(optimizeFilter({ createdAt: { $gt: d3, $lt: d1 } }, dateOpts)).toEqual({
             createdAt: { $in: [] },
         });
 
         // Collapses equal inclusive Date bounds to direct Date equality
-        expect(optimizeFilter({ createdAt: { $gte: d2, $lte: new Date(d2.getTime()) } })).toEqual({
+        expect(optimizeFilter({ createdAt: { $gte: d2, $lte: new Date(d2.getTime()) } }, dateOpts)).toEqual({
             createdAt: d2,
         });
 
@@ -1054,24 +1062,25 @@ describe('filter-bearing pipelines', () =>
         });
 
         // Prunes $in elements outside numeric and Date range bounds
+        const scoreOpts = { scalarFields: [ 'score' ] };
         expect(optimizeFilter({
             score: { $in: [1, 5, 10, 15, 20], $gte: 5, $lt: 15 },
-        })).toEqual({
+        }, scoreOpts)).toEqual({
             score: { $in: [5, 10], $gte: 5, $lt: 15 },
         });
         expect(optimizeFilter({
             score: { $in: [5, 10], $gt: 5, $lte: 10 },
-        })).toEqual({
+        }, scoreOpts)).toEqual({
             score: { $in: [10], $gt: 5, $lte: 10 },
         });
         expect(optimizeFilter({
             score: { $in: [1, 2], $gt: 10 },
-        })).toEqual({
+        }, scoreOpts)).toEqual({
             score: { $in: [] },
         });
         expect(optimizeFilter({
             score: { $in: [5, 'ten', 20], $lt: 10 },
-        })).toEqual({
+        }, scoreOpts)).toEqual({
             score: { $in: [5, 'ten'], $lt: 10 },
         });
         const d1 = new Date('2025-01-01T00:00:00Z');
@@ -1079,7 +1088,7 @@ describe('filter-bearing pipelines', () =>
         const d3 = new Date('2025-12-01T00:00:00Z');
         expect(optimizeFilter({
             createdAt: { $in: [d1, d2, d3], $gt: d1, $lte: d2 },
-        })).toEqual({
+        }, { scalarFields: [ 'createdAt' ] })).toEqual({
             createdAt: { $in: [d2], $gt: d1, $lte: d2 },
         });
 
@@ -1311,7 +1320,7 @@ describe( 'production safe filter profile (8 active rules)', () =>
         expect( resAll65.b ).toBe( 1 );
 
         // Cross-filtering and range pruning supported on large value arrays
-        const crossIn65 = optimizeFilter({ a: { $in: in65, $ne: 0, $gt: 10 } });
+        const crossIn65 = optimizeFilter({ a: { $in: in65, $ne: 0, $gt: 10 } }, { scalarFields: [ 'a' ] });
         expect( crossIn65.a.$in.every(( x: number ) => x > 10 && x !== 0 )).toBe( true );
 
         const crossNin65 = optimizeFilter({ a: { $in: [ 0, 1 ], $nin: in65 } });
@@ -1766,6 +1775,30 @@ describe( 'production safe filter profile (8 active rules)', () =>
             ]
         };
         expect( optimizeFilter( crossTypeOr )).toEqual( crossTypeOr );
+    });
+
+    it( 'eliminates redundant $exists:true and detects cross-$and $exists:false contradictions', () =>
+    {
+        // Redundant $exists: true dropped when another operator guarantees existence
+        expect( optimizeFilter({ age: { $exists: true, $gt: 18 } })).toEqual({ age: { $gt: 18 } });
+        expect( optimizeFilter({ status: { $exists: true, $eq: 'active' } })).toEqual({ status: 'active' });
+        expect( optimizeFilter({ status: { $exists: true, $in: [ 'a', 'b' ] } })).toEqual({ status: { $in: [ 'a', 'b' ] } });
+        expect( optimizeFilter({ createdAt: { $exists: true, $lte: new Date( '2026-01-01' ) } })).toEqual({ createdAt: { $lte: new Date( '2026-01-01' ) } });
+
+        // Preserved when paired with operators that match null/missing
+        expect( optimizeFilter({ a: { $exists: true, $eq: null } })).toEqual({ a: { $exists: true, $eq: null } });
+        expect( optimizeFilter({ a: { $exists: true, $in: [ null, 1 ] } })).toEqual({ a: { $exists: true, $in: [ null, 1 ] } });
+        expect( optimizeFilter({ a: { $exists: true, $ne: 5 } })).toEqual({ a: { $exists: true, $ne: 5 } });
+
+        // Cross-$and $exists: false contradictions
+        expect( optimizeFilter({ $and: [ { a: { $exists: false } }, { a: 5 } ] })).toEqual({ a: { $in: [] } });
+        expect( optimizeFilter({ a: { $exists: false }, $and: [ { a: { $gt: 1 } } ] })).toEqual({ a: { $in: [] } });
+        expect( optimizeFilter({ a: { $exists: true }, $and: [ { a: { $exists: false } } ] })).toEqual({ a: { $in: [] } });
+        expect( optimizeFilter({ a: 5, $and: [ { a: { $exists: false } } ] })).toEqual({ a: { $in: [] } });
+        expect( optimizeFilter({ a: { $exists: false }, $and: [ { a: { $eq: null } } ] })).toEqual({
+            a    : { $exists: false },
+            $and : [ { a: { $eq: null } } ]
+        });
     });
 } );
 

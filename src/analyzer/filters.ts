@@ -11,7 +11,8 @@ import {
     joinDeterminism,
     joinErrors,
 } from './semantics';
-import { isPlainObject, rewriteSafeBsonArrays } from '../utils.js';
+import { getActiveSession } from '../session.js';
+import { isPlainObject } from '../utils.js';
 
 const LOGICAL_OPERATORS = new Set(['$and', '$or', '$nor']);
 
@@ -79,7 +80,9 @@ function isRewriteSafeBsonArray(
     ancestors?  : WeakSet<object>
 ): boolean
 {
-    if( rewriteSafeBsonArrays.has( arr )){ return true }
+    const cache = getActiveSession()?.rewriteSafeBsonArrays;
+
+    if( cache?.has( arr )){ return true }
 
     const len = arr.length;
 
@@ -120,7 +123,7 @@ function isRewriteSafeBsonArray(
         }
     }
 
-    rewriteSafeBsonArrays.add( arr );
+    cache?.add( arr );
 
     return true;
 }
@@ -662,9 +665,6 @@ function analyzeFilterObject(
     return summary;
 }
 
-const defaultFilterSummaryCache = new WeakMap<object, FilterSummary>();
-const rewriteSafeFilterCache = new WeakMap<object, boolean>();
-
 function isDefaultFilterAnalysisContext(
     context: SemanticAnalysisContext
 ): boolean
@@ -689,22 +689,24 @@ export function analyzeFilter(
         return summary;
     }
 
-    if( isDefaultFilterAnalysisContext( context ))
+    const cache = isDefaultFilterAnalysisContext( context )
+        ? getActiveSession()?.filterSummary
+        : undefined;
+
+    if( cache !== undefined )
     {
-        const cached = defaultFilterSummaryCache.get( filter );
+        const cached = cache.get( filter );
 
         if( cached !== undefined )
         {
             return cached;
         }
-
-        const summary = analyzeFilterObject( filter, context, false );
-        defaultFilterSummaryCache.set( filter, summary );
-
-        return summary;
     }
 
-    return analyzeFilterObject( filter, context, false );
+    const summary = analyzeFilterObject( filter, context, false );
+    cache?.set( filter, summary );
+
+    return summary;
 }
 
 export function isFilterRewriteSafe( filter: unknown ): boolean
@@ -714,22 +716,27 @@ export function isFilterRewriteSafe( filter: unknown ): boolean
         return false;
     }
 
-    const cached = rewriteSafeFilterCache.get( filter );
+    const cache = getActiveSession()?.filterRewriteSafe;
 
-    if( cached !== undefined )
+    if( cache !== undefined )
     {
-        return cached;
+        const cached = cache.get( filter );
+
+        if( cached !== undefined )
+        {
+            return cached;
+        }
     }
 
     const safe = isRewriteSafeFilterObject( filter );
-    rewriteSafeFilterCache.set( filter, safe );
+    cache?.set( filter, safe );
 
     return safe;
 }
 
 export function markFilterRewriteSafe( filter: Record<string, unknown> ): void
 {
-    rewriteSafeFilterCache.set( filter, true );
+    getActiveSession()?.filterRewriteSafe.set( filter, true );
 }
 
 export function isFilterContradiction( filter: unknown ): boolean

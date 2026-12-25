@@ -414,8 +414,8 @@ describe('filter semantics', () =>
             activePipelines : new WeakSet()
         });
 
-        expect( secondDefault ).toBe( firstDefault );
-        expect( withProvenanceAndActivePipelines ).toBe( firstDefault );
+        expect( secondDefault ).toEqual( firstDefault );
+        expect( withProvenanceAndActivePipelines ).toEqual( firstDefault );
 
         const foreignSummary = analyzeFilter( filter, {
             documentScope: 'foreign'
@@ -458,7 +458,7 @@ describe('filter semantics', () =>
         expect( elemMatchSummary.dependencies.element ).toEqual( new Set([ 'nested' ]));
         expect( topLevelLogicalSummary.dependencies.local ).toEqual( new Set([ 'nested' ]));
         expect( directBranchSummary.dependencies.local ).toEqual( new Set([ 'nested' ]));
-        expect( analyzeFilter( sharedBranch )).toBe( directBranchSummary );
+        expect( analyzeFilter( sharedBranch )).toEqual( directBranchSummary );
 
         const sharedSafeCondition = { $in: [ 1, 2, 3 ] };
         const sharedUnsafeCondition = { $in: [ undefined ] };
@@ -1148,5 +1148,35 @@ describe('public stage adapter', () =>
         expect(firstNonZero.index).toBe(2);
         expect(secondNonZero.index).toBe(3);
         expect(zeroIndexHit.index).toBe(0);
+    });
+
+    it('covers getStageInfo projection/graphLookup branches and mixed invalid literal arrays', () =>
+    {
+        expect(isFilterRewriteSafe({ a: { $in: [ new Date(), undefined ] } })).toBe(false);
+
+        const exclProject = getStageInfo({ $project: { secret: 0 } }, 1);
+        expect(exclProject.usedFields.size).toBe(0);
+        expect(exclProject.producedFields.size).toBe(0);
+
+        const inclWithoutId = getStageInfo({ $project: { name: 1 } }, 2);
+        expect(inclWithoutId.usedFields.has('_id')).toBe(false);
+        expect(inclWithoutId.producedFields.has('_id')).toBe(false);
+
+        const graphInfo = getStageInfo({
+            $graphLookup: {
+                from: 'nodes',
+                startWith: '$parentId',
+                connectFromField: 'parentId',
+                connectToField: '_id',
+                as: 'ancestors',
+                depthField: 'depth',
+                restrictSearchWithMatch: { active: true }
+            }
+        }, 3);
+        expect(graphInfo.producedFields.has('ancestors')).toBe(true);
+        expect(graphInfo.producedFields.has('depth')).toBe(true);
+        expect(graphInfo.usedFields.has('parentId')).toBe(true);
+        expect(graphInfo.usedFields.has('_id')).toBe(true);
+        expect(graphInfo.usedFields.has('active')).toBe(true);
     });
 });

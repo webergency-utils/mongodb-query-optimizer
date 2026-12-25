@@ -1,12 +1,13 @@
 import { DEFAULT_GUARANTEE_CONTEXT, GuaranteeContext } from '../guarantees.js';
 import { getStageSpec } from './helpers.js';
 import { PipelinePass } from './types.js';
-import 
-{ 
+import
+{
     proveRedundantDownstreamSortInPipeline,
-    proveRedundantSortEliminationInPipeline, 
-    isEmptySort 
-} 
+    proveRedundantSortEliminationInPipeline,
+    proveSortKeyPruningByUpstreamEquality,
+    isEmptySort
+}
 from './sort-proofs.js';
 
 export class RedundantSortEliminationPass implements PipelinePass
@@ -30,6 +31,20 @@ export class RedundantSortEliminationPass implements PipelinePass
 
             if( proveRedundantSortEliminationInPipeline( pipeline, i, context ))
             {
+                continue;
+            }
+
+            const pruneProof = proveSortKeyPruningByUpstreamEquality( pipeline, i, context );
+
+            if( pruneProof )
+            {
+                if( pruneProof.replacementStage === null )
+                {
+                    continue;
+                }
+
+                sortCount++;
+                forwardFiltered.push( pruneProof.replacementStage );
                 continue;
             }
 

@@ -1,4 +1,4 @@
-import { GuaranteeContext } from '../guarantees.js';
+import { DEFAULT_GUARANTEE_CONTEXT, GuaranteeContext, isScalarField } from '../guarantees.js';
 import { isPlainObject } from '../utils.js';
 import { isStageProvenErrorFree } from './guarantee-guards.js';
 import
@@ -307,6 +307,11 @@ export function proveBucketFilterPushdown(
     else
     {
         prefilter.$or = prefilterDisjunction;
+    }
+
+    if( bucketSpec.default !== undefined && !isScalarField( sourceField, context ?? DEFAULT_GUARANTEE_CONTEXT ))
+    {
+        retainIdInPostfilter = true;
     }
 
     const remainingConjuncts = conjuncts

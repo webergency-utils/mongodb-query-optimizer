@@ -1,9 +1,11 @@
 import { analyzeStage } from '../analyzer/semantics.js';
-import { GuaranteeContext } from '../guarantees.js';
+import { isSafeImplicitEqualityValue } from '../filter-rule-registry.js';
+import { DEFAULT_GUARANTEE_CONTEXT, GuaranteeContext, isScalarField } from '../guarantees.js';
 import { isEmptyObject, isPlainObject } from '../utils.js';
 import { canRemoveStage } from './guarantee-guards.js';
 import
 {
+    decomposeFilterIntoConjuncts,
     getSingleStageEntry,
     getStageSpec,
     isSingleKeyStage
@@ -387,4 +389,171 @@ export function proveRedundantDownstreamSortInPipeline(
     }
 
     return false;
+}
+
+export interface SortKeyPruningProof
+{
+    readonly replacementStage : { readonly $sort: Record<string, 1 | -1> } | null
+}
+
+function isPinnedEqualityCondition( cond: unknown ): boolean
+{
+    if( isSafeImplicitEqualityValue( cond )){ return true }
+
+    return (
+        isPlainObject( cond )
+        && Object.keys( cond ).length === 1
+        && '$eq' in cond
+        && isSafeImplicitEqualityValue( cond.$eq )
+    );
+}
+
+function isFieldOverlappedBySet( field: string, paths: ReadonlySet<string> ): boolean
+{
+    for( const p of paths )
+    {
+        if(
+            p === field
+            || field.startsWith( `${ p }.` )
+            || p.startsWith( `${ field }.` )
+        )
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Proves that a `$sort` can drop any keys pinned to constant equality on
+ * declared `scalarFields` by an upstream `$match`, or be eliminated entirely
+ * when an upstream `$match` pins unique `_id` to a scalar equality.
+ */
+export function proveSortKeyPruningByUpstreamEquality(
+    pipeline  : readonly unknown[],
+    sortIndex : number,
+    context?  : GuaranteeContext
+): SortKeyPruningProof | null
+{
+    if( sortIndex <= 0 || ( context && !canRemoveStage( pipeline[ sortIndex ], context )))
+    {
+        return null;
+    }
+
+    const entries = parseNumericSortEntries( pipeline[ sortIndex ] );
+
+    if( !entries ){ return null }
+
+    const effectiveContext = context ?? DEFAULT_GUARANTEE_CONTEXT;
+    let prefixPreservesUniqueId = true;
+
+    for( let i = 0; i < sortIndex; i++ )
+    {
+        const sem = analyzeStage( pipeline[ i ] );
+
+        if(
+            sem.malformed
+            || sem.unknown
+            || ( sem.cardinality !== 'preserves' && sem.cardinality !== 'filters' )
+            || doesStageTouchSortField( sem, '_id' )
+        )
+        {
+            prefixPreservesUniqueId = false;
+            break;
+        }
+    }
+
+    const invalidatedFields = new Set<string>();
+    const pinnedScalarFields = new Set<string>();
+
+    for( let i = sortIndex - 1; i >= 0; i-- )
+    {
+        const stage = pipeline[ i ];
+        const matchSpec = getStageSpec<Record<string, any>>( stage, '$match' );
+
+        if( matchSpec )
+        {
+            const conjuncts = decomposeFilterIntoConjuncts( matchSpec );
+
+            for( const conjunct of conjuncts )
+            {
+                const keys = Object.keys( conjunct );
+
+                if( keys.length !== 1 ){ continue }
+
+                const field = keys[ 0 ]!;
+
+                if( field.startsWith( '$' )){ continue }
+
+                if( !isPinnedEqualityCondition( conjunct[ field ] )){ continue }
+
+                if( field === '_id' && prefixPreservesUniqueId )
+                {
+                    return { replacementStage: null };
+                }
+
+                if(
+                    isScalarField( field, effectiveContext )
+                    && !isFieldOverlappedBySet( field, invalidatedFields )
+                )
+                {
+                    pinnedScalarFields.add( field );
+                }
+            }
+
+            continue;
+        }
+
+        const sem = analyzeStage( stage );
+
+        if(
+            sem.malformed
+            || sem.unknown
+            || sem.writes.has( '*' )
+            || sem.modifies.has( '*' )
+            || sem.removes.has( '*' )
+            || sem.writes.has( '?' )
+            || sem.modifies.has( '?' )
+            || sem.removes.has( '?' )
+        )
+        {
+            break;
+        }
+
+        if( sem.projection && sem.projection.mode === 'inclusion' )
+        {
+            for( const [ key ] of entries )
+            {
+                if( doesStageTouchSortField( sem, key ))
+                {
+                    invalidatedFields.add( key );
+                }
+            }
+        }
+
+        for( const f of sem.writes ){ invalidatedFields.add( f ) }
+
+        for( const f of sem.modifies ){ invalidatedFields.add( f ) }
+
+        for( const f of sem.removes ){ invalidatedFields.add( f ) }
+    }
+
+    const kept = entries.filter(([ key ]) => !pinnedScalarFields.has( key ));
+
+    if( kept.length === entries.length )
+    {
+        return null;
+    }
+
+    if( kept.length === 0 )
+    {
+        return { replacementStage: null };
+    }
+
+    return {
+        replacementStage: {
+            $sort: Object.fromEntries( kept ) as Record<string, 1 | -1>
+        }
+    };
 }

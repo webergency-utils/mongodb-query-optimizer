@@ -697,6 +697,159 @@ export function containsGetField( value: unknown, inExpr: boolean = false ): boo
     return false;
 }
 
+function isSimpleLocalFieldPath( value: unknown ): value is string
+{
+    return (
+        typeof value === 'string'
+        && value.startsWith( '$' )
+        && !value.startsWith( '$$' )
+        && value.length > 1
+    );
+}
+
+function prefixFilterFieldPaths(
+    filter : Record<string, unknown>,
+    prefix : string
+): Record<string, unknown> | null
+{
+    const result: Record<string, unknown> = {};
+
+    for( const [ key, val ] of Object.entries( filter ))
+    {
+        if( LOGICAL_FILTER_OPERATORS.has( key ))
+        {
+            const mapped: Record<string, unknown>[] = [];
+
+            for( const branch of val as Record<string, unknown>[] )
+            {
+                const prefixed = prefixFilterFieldPaths( branch, prefix );
+
+                if( !prefixed ){ return null }
+
+                mapped.push( prefixed );
+            }
+
+            result[ key ] = mapped;
+            continue;
+        }
+
+        if( key.startsWith( '$' ))
+        {
+            return null;
+        }
+
+        result[ `${ prefix }.${ key }` ] = val;
+    }
+
+    return result;
+}
+
+function proveSetWindowFieldsPartitionPushdown(
+    preceding  : StageSemantics,
+    matchStage : { readonly $match: Record<string, unknown> },
+    match      : StageSemantics
+): MatchPushdownProof | null
+{
+    if(
+        preceding.malformed
+        || preceding.unknown
+        || preceding.determinism !== 'deterministic'
+        || preceding.observable.determinism !== 'deterministic'
+    )
+    {
+        return null;
+    }
+
+    const spec = ( preceding.stage as Record<string, unknown> ).$setWindowFields;
+
+    if( !isPlainObject( spec ) || !isSimpleLocalFieldPath( spec.partitionBy ))
+    {
+        return null;
+    }
+
+    const partitionField = spec.partitionBy.slice( 1 );
+
+    if(
+        !arePathsDisjoint( [ partitionField ], preceding.writes )
+        || !arePathsDisjoint( [ partitionField ], preceding.modifies )
+    )
+    {
+        return null;
+    }
+
+    const isStrictlyPartitionPath = ( depPath: string ): boolean =>
+        depPath === partitionField || depPath.startsWith( `${ partitionField }.` );
+
+    const allDepsInPartition = ( sem: StageSemantics ): boolean =>
+        sem.dependencies.local.size > 0
+        && Array.from( sem.dependencies.local ).every( isStrictlyPartitionPath );
+
+    if( allDepsInPartition( match ))
+    {
+        return { matchStage };
+    }
+
+    const conjuncts = decomposeFilterIntoConjuncts( matchStage.$match );
+
+    if( conjuncts.length <= 1 ){ return null }
+
+    const pushable: Record<string, unknown>[] = [];
+    const residual: Record<string, unknown>[] = [];
+
+    for( const conjunct of conjuncts )
+    {
+        const conjunctSem = analyzeStage({ $match: conjunct });
+
+        if( isSafeMatchSummary( conjunctSem ) && allDepsInPartition( conjunctSem ))
+        {
+            pushable.push( conjunct );
+        }
+        else
+        {
+            residual.push( conjunct );
+        }
+    }
+
+    if( pushable.length === 0 ){ return null }
+
+    return {
+        matchStage: { $match: combineConjuncts( pushable ) },
+        residualStage: { $match: combineConjuncts( residual ) }
+    };
+}
+
+function proveReplaceRootFieldPathPushdown(
+    preceding  : StageSemantics,
+    matchStage : { readonly $match: Record<string, unknown> }
+): MatchPushdownProof | null
+{
+    if(
+        preceding.malformed
+        || preceding.unknown
+        || preceding.determinism !== 'deterministic'
+        || preceding.observable.determinism !== 'deterministic'
+    )
+    {
+        return null;
+    }
+
+    const rawSpec = ( preceding.stage as Record<string, any> )[ preceding.operator ];
+    const rootExpr = preceding.operator === '$replaceRoot'
+        ? rawSpec.newRoot
+        : rawSpec;
+
+    if( !isSimpleLocalFieldPath( rootExpr ))
+    {
+        return null;
+    }
+
+    const rewritten = prefixFilterFieldPaths( matchStage.$match, rootExpr.slice( 1 ));
+
+    if( !rewritten ){ return null }
+
+    return { matchStage: { $match: rewritten } };
+}
+
 /**
  * Proves one adjacent backward movement of a match stage. A successful proof
  * carries the complete syntax-aware rewrite that must move with the stage.
@@ -731,6 +884,19 @@ export function proveMatchPushdownAcrossStage(
         return proveDisjointMatchPushdown( preceding.modifies, matchStage, match );
     }
 
+    if( !context?.strictErrors && preceding.operator === '$setWindowFields' )
+    {
+        return proveSetWindowFieldsPartitionPushdown( preceding, matchStage, match );
+    }
+
+    if(
+        !context?.strictErrors
+        && ( preceding.operator === '$replaceRoot' || preceding.operator === '$replaceWith' )
+    )
+    {
+        return proveReplaceRootFieldPathPushdown( preceding, matchStage );
+    }
+
     if (!isSafePassiveSummary(preceding))
     {
         return null;
@@ -739,15 +905,6 @@ export function proveMatchPushdownAcrossStage(
     if( preceding.operator === '$unset' )
     {
         return proveDisjointMatchPushdown( preceding.removes, matchStage, match );
-    }
-
-    if (
-        preceding.operator !== "$project"
-        && preceding.operator !== "$addFields"
-        && preceding.operator !== "$set"
-    )
-    {
-        return null;
     }
 
     const aliases = extractDirectAliases(preceding);

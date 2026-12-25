@@ -59,6 +59,13 @@ export interface PipelineTemplate
 
 export const RANDOM_PIPELINE_TEMPLATES: readonly PipelineTemplate[] = Object.freeze([
     {
+        passId: 'expr-match-normalization',
+        buildPipeline: ( _random, _index ) => [
+            { $sort: { _id: 1 } },
+            { $match: { $expr: { $eq: [ '$status', 'active' ] } } }
+        ]
+    },
+    {
         passId: 'filter-optimization',
         buildPipeline: ( _random, _index ) => [
             { $sort: { _id: 1 } },

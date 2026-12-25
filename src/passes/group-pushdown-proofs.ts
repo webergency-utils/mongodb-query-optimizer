@@ -13,11 +13,62 @@ export interface GroupFilterPushdownProof
     postfilterStage: { $match: Record<string, any> } | null;
 }
 
-function isNullAndEmptyRejectingScalar( val: unknown ): boolean
+const NULL_PROPAGATING_UNARY_OPS = new Set([
+    '$year',
+    '$month',
+    '$dayOfMonth',
+    '$dayOfWeek',
+    '$dayOfYear',
+    '$hour',
+    '$minute',
+    '$second',
+    '$millisecond',
+    '$isoDayOfWeek',
+    '$isoWeek',
+    '$isoWeekYear',
+    '$week',
+    '$abs',
+    '$ceil',
+    '$floor',
+    '$trunc',
+    '$sqrt',
+    '$ln',
+    '$log10',
+    '$exp',
+    '$sin',
+    '$cos',
+    '$tan',
+    '$asin',
+    '$acos',
+    '$atan',
+    '$sinh',
+    '$cosh',
+    '$tanh',
+    '$asinh',
+    '$acosh',
+    '$atanh',
+    '$degreesToRadians',
+    '$radiansToDegrees',
+    '$toInt',
+    '$toLong',
+    '$toDouble',
+    '$toDecimal',
+    '$toDate',
+    '$toObjectId',
+    '$toString',
+    '$toBool'
+]);
+
+const EMPTY_STRING_ON_NULL_UNARY_OPS = new Set([
+    '$toUpper',
+    '$toLower'
+]);
+
+function isNonNullScalar( val: unknown, rejectEmptyString: boolean ): boolean
 {
     if( typeof val === 'string' )
     {
-        return val.length > 0;
+        return rejectEmptyString ? val.length > 0 : true;
     }
 
     return typeof val === 'number'
@@ -25,9 +76,21 @@ function isNullAndEmptyRejectingScalar( val: unknown ): boolean
         || val instanceof Date;
 }
 
+function conditionRejectsNullByOp( op: string, condition: unknown ): boolean
+{
+    return NULL_PROPAGATING_UNARY_OPS.has( op )
+        ? conditionRejectsNull( condition )
+        : conditionRejectsNullAndEmpty( condition );
+}
+
+function isSupportedComputedUnaryOp( op: string ): boolean
+{
+    return NULL_PROPAGATING_UNARY_OPS.has( op ) || EMPTY_STRING_ON_NULL_UNARY_OPS.has( op );
+}
+
 function conditionRejectsNull( condition: unknown ): boolean
 {
-    if( isNullAndEmptyRejectingScalar( condition ))
+    if( isNonNullScalar( condition, false ))
     {
         return true;
     }
@@ -42,7 +105,7 @@ function conditionRejectsNull( condition: unknown ): boolean
         return true;
     }
 
-    if( '$eq' in condition && isNullAndEmptyRejectingScalar( condition.$eq ))
+    if( '$eq' in condition && isNonNullScalar( condition.$eq, false ))
     {
         return true;
     }
@@ -51,15 +114,53 @@ function conditionRejectsNull( condition: unknown ): boolean
         '$in' in condition
         && Array.isArray( condition.$in )
         && condition.$in.length > 0
-        && condition.$in.every( isNullAndEmptyRejectingScalar )
+        && condition.$in.every(( item ) => isNonNullScalar( item, false ))
     )
     {
         return true;
     }
 
     if(
-        ( '$gt' in condition && isNullAndEmptyRejectingScalar( condition.$gt ))
-        || ( '$gte' in condition && isNullAndEmptyRejectingScalar( condition.$gte ))
+        ( '$gt' in condition && isNonNullScalar( condition.$gt, false ))
+        || ( '$gte' in condition && isNonNullScalar( condition.$gte, false ))
+    )
+    {
+        return true;
+    }
+
+    return false;
+}
+
+function conditionRejectsNullAndEmpty( condition: unknown ): boolean
+{
+    if( isNonNullScalar( condition, true ))
+    {
+        return true;
+    }
+
+    if( !isPlainObject( condition ))
+    {
+        return false;
+    }
+
+    if( '$eq' in condition && isNonNullScalar( condition.$eq, true ))
+    {
+        return true;
+    }
+
+    if(
+        '$in' in condition
+        && Array.isArray( condition.$in )
+        && condition.$in.length > 0
+        && condition.$in.every(( item ) => isNonNullScalar( item, true ))
+    )
+    {
+        return true;
+    }
+
+    if(
+        ( '$gt' in condition && isNonNullScalar( condition.$gt, false ))
+        || ( '$gte' in condition && isNonNullScalar( condition.$gte, true ))
     )
     {
         return true;
@@ -163,7 +264,7 @@ export function proveGroupFilterPushdown(
     {
         const idKeys = Object.keys( idSpec );
         const directFieldMap = new Map<string, string>();
-        const computedFieldMap = new Map<string, string>();
+        const computedFieldMap = new Map<string, { field: string; op: string }>();
         let isValidComposite = idKeys.length > 0 && !idKeys.some(( k ) => k.startsWith( '$' ));
 
         if( isValidComposite )
@@ -184,8 +285,9 @@ export function proveGroupFilterPushdown(
                 else if( isPlainObject( subSpec ))
                 {
                     const subOpKeys = Object.keys( subSpec );
-                    const subOpArg = subOpKeys.length === 1 && subOpKeys[ 0 ]!.startsWith( '$' )
-                        ? subSpec[ subOpKeys[ 0 ]! ]
+                    const subOp = subOpKeys.length === 1 ? subOpKeys[ 0 ]! : '';
+                    const subOpArg = isSupportedComputedUnaryOp( subOp )
+                        ? subSpec[ subOp ]
                         : null;
 
                     if(
@@ -195,7 +297,7 @@ export function proveGroupFilterPushdown(
                         && subOpArg.length > 1
                     )
                     {
-                        computedFieldMap.set( k, subOpArg.slice( 1 ));
+                        computedFieldMap.set( k, { field: subOpArg.slice( 1 ), op: subOp });
                     }
                     else
                     {
@@ -240,12 +342,33 @@ export function proveGroupFilterPushdown(
                 {
                     if( isPlainObject( val ))
                     {
-                        for( const [ subKey, subVal ] of Object.entries( val ))
+                        const valEntries = Object.entries( val );
+
+                        if( valEntries.length === 0 || valEntries.some(([ k ]) => k.startsWith( '$' )))
+                        {
+                            return null;
+                        }
+
+                        for( const [ subKey, subVal ] of valEntries )
                         {
                             if( directFieldMap.has( subKey ))
                             {
+                                if( subVal === null )
+                                {
+                                    continue;
+                                }
+
                                 const sourceField = directFieldMap.get( subKey )!;
-                                prefilterConjuncts.push( { [ sourceField ]: subVal } );
+                                const isLiteralOpDoc = (
+                                    isPlainObject( subVal )
+                                    && Object.keys( subVal ).some(( k ) => k.startsWith( '$' ))
+                                );
+
+                                prefilterConjuncts.push(
+                                    isLiteralOpDoc
+                                        ? { [ sourceField ]: { $eq: subVal } }
+                                        : { [ sourceField ]: subVal }
+                                );
                                 hasIdCondition = true;
                             }
                             else
@@ -253,6 +376,8 @@ export function proveGroupFilterPushdown(
                                 return null;
                             }
                         }
+
+                        postfilterConjuncts.push( conjunct );
                     }
                     else
                     {
@@ -289,9 +414,11 @@ export function proveGroupFilterPushdown(
                     }
                     else if( computedFieldMap.has( subKey ))
                     {
-                        if( dotIdx === -1 && conditionRejectsNull( val ))
+                        const computed = computedFieldMap.get( subKey )!;
+
+                        if( dotIdx === -1 && conditionRejectsNullByOp( computed.op, val ))
                         {
-                            const sourceField = computedFieldMap.get( subKey )!;
+                            const sourceField = computed.field;
 
                             if( !nullRejectedSources.has( sourceField ))
                             {
@@ -319,10 +446,11 @@ export function proveGroupFilterPushdown(
         {
             // Computed expression like { $toUpper: '$dept' }
             const opKeys = Object.keys( idSpec );
+            const op = opKeys.length === 1 ? opKeys[ 0 ]! : '';
 
-            if( opKeys.length === 1 && opKeys[ 0 ]!.startsWith( '$' ))
+            if( isSupportedComputedUnaryOp( op ))
             {
-                const opArg = idSpec[ opKeys[ 0 ]! ];
+                const opArg = idSpec[ op ];
 
                 if(
                     typeof opArg === 'string'
@@ -339,7 +467,7 @@ export function proveGroupFilterPushdown(
                         const entries = Object.entries( conjunct );
                         const [ key, val ] = entries[ 0 ]!;
 
-                        if( key === '_id' && conditionRejectsNull( val ))
+                        if( key === '_id' && conditionRejectsNullByOp( op, val ))
                         {
                             hasNullRejectingId = true;
                         }

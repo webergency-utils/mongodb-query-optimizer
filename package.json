@@ -1,10 +1,14 @@
 {
   "name": "@webergency-utils/mongodb-query-optimizer",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Deterministic, zero-dependency MongoDB query and aggregation pipeline optimizer with formal correctness proofs.",
   "type": "module",
   "author": "radixxko",
   "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": false,
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
@@ -29,7 +33,7 @@
   ],
   "scripts": {
     "clean": "rm -rf ./dist/*",
-    "build": "npm run clean && npm i && tsup",
+    "build": "npm run clean && tsup",
     "typecheck:source": "tsc --noEmit -p tsconfig.json",
     "typecheck:tests": "tsc --noEmit -p tsconfig.test.json",
     "typecheck": "npm run typecheck:source && npm run typecheck:tests",

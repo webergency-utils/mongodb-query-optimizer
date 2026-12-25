@@ -700,7 +700,7 @@ describe( 'abstract query shape generator and pretty printer', () =>
             };
 
             const formatted = formatAbstractQuery( query, { format: 'allman' });
-            expect( formatted ).toContain( '{ "$eq": [{ "$type": "$events.dropout" }, <string>] }' );
+            expect( formatted ).toContain( '{ "$eq": [<string>, { "$type": "$events.dropout" }] }' );
             expect( formatted ).toContain( '{ "$lt": ["$events.dropout", <Date>] }' );
         });
 
@@ -804,7 +804,7 @@ describe( 'abstract query shape generator and pretty printer', () =>
 
             const formatted = formatAbstractQuery( pipeline, { format: 'allman' });
             expect( formatted ).toContain( '"deleted": { "$ne": <boolean> }' );
-            expect( formatted ).toContain( '{ "$eq": [{ "$type": "$events.dropout" }, <string>] }' );
+            expect( formatted ).toContain( '{ "$eq": [<string>, { "$type": "$events.dropout" }] }' );
             expect( formatted ).toContain( '{ "$lt": ["$events.dropout", <Date>] }' );
             expect( formatted ).toContain( '{ "$sort": { "_id": -1 } }' );
             expect( formatted ).toContain( '{ "$limit": 25 }' );

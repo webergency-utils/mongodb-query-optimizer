@@ -129,10 +129,14 @@ describe( 'bucket-pushdown-proofs unit and branch analysis', () =>
 
         expect( proofScalar ).toEqual({
             prefilterStage: { $match: { year: { $gte: 1990, $lt: 2000 } } },
-            postfilterStage: null
+            postfilterStage: { $match: { _id: 1990 } }
         });
 
-        const proofEq = proveBucketFilterPushdown( bucketStage, { $match: { _id: { $eq: 2000 } } } );
+        const proofEq = proveBucketFilterPushdown(
+            bucketStage,
+            { $match: { _id: { $eq: 2000 } } },
+            { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'year' ]) }
+        );
 
         expect( proofEq ).toEqual({
             prefilterStage: { $match: { year: { $gte: 2000, $lt: 2010 } } },
@@ -152,9 +156,11 @@ describe( 'bucket-pushdown-proofs unit and branch analysis', () =>
         };
 
         // Contiguous 1990 and 2000 -> collapses to range [1990, 2010)
+        const scalarYearCtx = { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'year' ]) };
         const proofContiguous = proveBucketFilterPushdown(
             bucketStage,
-            { $match: { _id: { $in: [ 1990, 2000 ] } } }
+            { $match: { _id: { $in: [ 1990, 2000 ] } } },
+            scalarYearCtx
         );
 
         expect( proofContiguous ).toEqual({
@@ -165,7 +171,8 @@ describe( 'bucket-pushdown-proofs unit and branch analysis', () =>
         // Non-contiguous 1990 and 2010 -> $or of ranges
         const proofNonContiguous = proveBucketFilterPushdown(
             bucketStage,
-            { $match: { _id: { $in: [ 1990, 2010 ] } } }
+            { $match: { _id: { $in: [ 1990, 2010 ] } } },
+            scalarYearCtx
         );
 
         expect( proofNonContiguous ).toEqual({
@@ -195,7 +202,8 @@ describe( 'bucket-pushdown-proofs unit and branch analysis', () =>
 
         const proof = proveBucketFilterPushdown(
             bucketStage,
-            { $match: { _id: 18, count: { $gt: 5 }, active: true } }
+            { $match: { _id: 18, count: { $gt: 5 }, active: true } },
+            { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'metadata.age' ]) }
         );
 
         expect( proof ).toEqual({
@@ -274,7 +282,10 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
             { $match: { _id: 1990 } }
         ];
 
-        const optimized = pass.execute( pipeline );
+        const optimized = pass.execute(
+            pipeline,
+            { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'year' ]) }
+        );
 
         expect( optimized ).toEqual(
         [
@@ -305,7 +316,10 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
             { $match: { _id: 1990 } }
         ];
 
-        const optimized = pass.execute( pipeline );
+        const optimized = pass.execute(
+            pipeline,
+            { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'year' ]) }
+        );
 
         expect( optimized ).toEqual(
         [
@@ -335,7 +349,10 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
             { $match: { _id: 1990, count: { $gt: 5 } } }
         ];
 
-        const optimized = pass.execute( pipeline );
+        const optimized = pass.execute(
+            pipeline,
+            { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'year' ]) }
+        );
 
         expect( optimized ).toEqual(
         [
@@ -375,7 +392,7 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
             { $match: { _id: 1990 } }
         ];
 
-        const optimizedPipeline = optimizePipeline( rawPipeline );
+        const optimizedPipeline = optimizePipeline( rawPipeline, { scalarFields: [ 'year' ] } );
         const rawResult = runMockPipeline( dataset, rawPipeline );
         const optimizedResult = runMockPipeline( dataset, optimizedPipeline );
 
@@ -423,10 +440,13 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
             }
         };
 
+        const scalarYearCtx = { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'year' ]) };
+
         // { _id: { $ne: 'other' } } where 'other' is different type from numeric boundaries
         expect( proveBucketFilterPushdown(
             bucketWithStringDefault,
-            { $match: { _id: { $ne: 'other' }, count: { $gte: 2 } } }
+            { $match: { _id: { $ne: 'other' }, count: { $gte: 2 } } },
+            scalarYearCtx
         )).toEqual({
             prefilterStage: { $match: { year: { $gte: 1990, $lt: 2010 } } },
             postfilterStage: { $match: { count: { $gte: 2 } } }
@@ -442,7 +462,8 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
         };
         expect( proveBucketFilterPushdown(
             bucketWithNumericDefault,
-            { $match: { _id: { $ne: 9999 } } }
+            { $match: { _id: { $ne: 9999 } } },
+            scalarYearCtx
         )).toEqual({
             prefilterStage: { $match: { year: { $gte: 1990, $lt: 2010 } } },
             postfilterStage: null
@@ -457,7 +478,8 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
         };
         expect( proveBucketFilterPushdown(
             bucketWithLowNumericDefault,
-            { $match: { _id: { $ne: 1800 } } }
+            { $match: { _id: { $ne: 1800 } } },
+            scalarYearCtx
         )).toEqual({
             prefilterStage: { $match: { year: { $gte: 1990, $lt: 2010 } } },
             postfilterStage: null
@@ -489,7 +511,8 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
         // $nin containing default value (only default vs default + boundary)
         expect( proveBucketFilterPushdown(
             bucketWithStringDefault,
-            { $match: { _id: { $nin: [ 'other', 'unused' ] } } }
+            { $match: { _id: { $nin: [ 'other', 'unused' ] } } },
+            scalarYearCtx
         )).toEqual({
             prefilterStage: { $match: { year: { $gte: 1990, $lt: 2010 } } },
             postfilterStage: null
@@ -506,7 +529,8 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
         // $or over _id branches
         expect( proveBucketFilterPushdown(
             bucketWithStringDefault,
-            { $match: { $or: [ { _id: 1990 }, { _id: 2000 } ], count: { $gt: 1 } } }
+            { $match: { $or: [ { _id: 1990 }, { _id: 2000 } ], count: { $gt: 1 } } },
+            scalarYearCtx
         )).toEqual({
             prefilterStage: {
                 $match: {
@@ -521,7 +545,8 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
 
         expect( proveBucketFilterPushdown(
             bucketWithStringDefault,
-            { $match: { $or: [ { _id: 1990 }, { _id: 2000 } ] } }
+            { $match: { $or: [ { _id: 1990 }, { _id: 2000 } ] } },
+            scalarYearCtx
         )).toEqual({
             prefilterStage: {
                 $match: {
@@ -536,12 +561,56 @@ describe( 'BucketFilterPushdownPass execution and parity', () =>
 
         expect( proveBucketFilterPushdown(
             bucketWithStringDefault,
-            { $match: { $or: [ { _id: 1990 }, 'invalid' ] } }
+            { $match: { $or: [ 'invalid', { _id: 1990 } ] } }
         )).toBeNull();
 
         expect( proveBucketFilterPushdown(
             bucketWithStringDefault,
             { $match: { $or: [ { _id: 1990 }, { _id: 2000, count: 5 } ] } }
         )).toBeNull();
+
+        // $or branch retains postfilter when bucket has default and field is not declared scalar
+        expect( proveBucketFilterPushdown(
+            bucketWithStringDefault,
+            { $match: { $or: [ { _id: 1990 }, { _id: 2000 } ] } }
+        )).toBeNull();
+    });
+
+    it( 'prevents duplicate prefilter oscillation when covered projection sits before $bucket with default', () =>
+    {
+        const pipeline =
+        [
+            {
+                $bucket: {
+                    groupBy: '$year',
+                    boundaries: [ 1990, 2000, 2010 ],
+                    default: 'other'
+                }
+            },
+            { $match: { _id: { $nin: [ 'other', 1990 ] } } }
+        ];
+
+        const optimized = optimizePipeline( pipeline );
+        const matchStages = optimized.filter(( stage: any ) => '$match' in stage && stage.$match.year !== undefined );
+
+        expect( matchStages ).toHaveLength( 1 );
+    });
+
+    it( 'retains _id postfilter for non-scalar $bucket with default so array values cannot leak', () =>
+    {
+        const pipeline =
+        [
+            {
+                $bucket: {
+                    groupBy: '$x',
+                    boundaries: [ 0, 10, 20 ],
+                    default: 'other'
+                }
+            },
+            { $match: { _id: 0 } }
+        ];
+
+        const optimized = optimizePipeline( pipeline );
+        expect( optimized[ optimized.length - 1 ] ).toEqual({ $match: { _id: 0 } });
     });
 });

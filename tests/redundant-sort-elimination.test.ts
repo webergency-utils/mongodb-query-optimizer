@@ -13,7 +13,8 @@ import
     isOrderAgnosticGroup, 
     proveRedundantDownstreamSortInPipeline,
     proveRedundantSortElimination,
-    proveRedundantSortEliminationInPipeline
+    proveRedundantSortEliminationInPipeline,
+    proveSortKeyPruningByUpstreamEquality
 } 
 from '../src/passes/sort-proofs';
 import { optimizePipeline } from './helpers/pre-gate-optimizer.js';
@@ -435,5 +436,143 @@ describe( 'RedundantSortEliminationPass execution and parity', () =>
             [ { $sort: { a: 1 } }, { $set: { b: 2 } }, { $sort: { a: 1 } } ],
             2
         )).toBe( true );
+    });
+
+    it('prunes equality-pinned scalar sort keys and eliminates sort after unique _id equality', () =>
+    {
+        const pass = new RedundantSortEliminationPass();
+        const statusCtx = { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'status' ]) };
+
+        // Drops pinned scalar key and keeps remaining sort key
+        expect( pass.execute(
+            [ { $match: { status: 'active' } }, { $sort: { status: 1, createdAt: -1 } } ],
+            statusCtx
+        )).toEqual([
+            { $match: { status: 'active' } },
+            { $sort: { createdAt: -1 } }
+        ]);
+
+        // Eliminates $sort completely when all keys are pinned scalar fields
+        expect( pass.execute(
+            [ { $match: { status: { $eq: 'active' } } }, { $sort: { status: 1 } } ],
+            statusCtx
+        )).toEqual([
+            { $match: { status: { $eq: 'active' } } }
+        ]);
+
+        // Without scalarFields, non-_id equality does NOT prune $sort
+        expect( pass.execute(
+            [ { $match: { status: 'active' } }, { $sort: { status: 1, createdAt: -1 } } ]
+        )).toEqual([
+            { $match: { status: 'active' } },
+            { $sort: { status: 1, createdAt: -1 } }
+        ]);
+
+        // Unique _id equality eliminates $sort (even across non-expanding stages preserving _id)
+        expect( pass.execute([
+            { $match: { _id: 'u1' } },
+            { $addFields: { x: 1 } },
+            { $sort: { x: -1 } }
+        ])).toEqual([
+            { $match: { _id: 'u1' } },
+            { $addFields: { x: 1 } }
+        ]);
+
+        // Blocked when $unwind or _id-modifying stage breaks _id uniqueness
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { _id: 'u1' } }, { $unwind: '$items' }, { $sort: { items: 1 } } ],
+            2
+        )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { _id: 'u1' } }, { $project: { _id: '$other', x: 1 } }, { $sort: { x: 1 } } ],
+            2
+        )).toBeNull();
+
+        // Guard branches: sortIndex 0, strictErrors on invalid sort, non-numeric sort, multi-key/$-key/non-eq conjuncts
+        expect( proveSortKeyPruningByUpstreamEquality( [ { $sort: { a: 1 } } ], 0 )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { _id: 1 } }, { $sort: 'invalid' } ],
+            1,
+            { strictFieldOrder: false, strictErrors: true }
+        )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { _id: 1 } }, { $sort: { score: { $meta: 'textScore' } } } ],
+            1
+        )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [
+                { $match: { $or: [ { status: 'a' }, { status: 'b' } ], count: { $gt: 1 } } },
+                { $sort: { status: 1 } }
+            ],
+            1,
+            statusCtx
+        )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { status: 'a', other: 1 } }, { $sort: { status: 1 } } ],
+            1,
+            statusCtx
+        )).toEqual({ replacementStage: null });
+
+        // Intermediate stage modifying/dropping pinned scalar field or wildcard/unknown stops backward scan
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { status: 'a' } }, { $set: { status: 'b' } }, { $sort: { status: 1 } } ],
+            2,
+            statusCtx
+        )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { status: 'a' } }, { $project: { other: 1 } }, { $sort: { status: 1 } } ],
+            2,
+            statusCtx
+        )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { status: 'a' } }, { $replaceRoot: { newRoot: '$sub' } }, { $sort: { status: 1 } } ],
+            2,
+            statusCtx
+        )).toBeNull();
+
+        // Dotted/ancestor overlap invalidation
+        const dottedCtx = { strictFieldOrder: false, strictErrors: false, scalarFields: new Set([ 'user.role' ]) };
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { 'user.role': 'admin' } }, { $set: { user: {} } }, { $sort: { 'user.role': 1 } } ],
+            2,
+            dottedCtx
+        )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { 'user.role': 'admin' } }, { $set: { 'user.name': 'x' } }, { $sort: { 'user.role': 1 } } ],
+            2,
+            dottedCtx
+        )).toEqual({ replacementStage: null });
+
+        // Multiple sort stages after a pruned $sort still proceed cleanly
+        expect( pass.execute(
+            [
+                { $match: { status: 'active' } },
+                { $sort: { status: 1, createdAt: -1 } },
+                { $limit: 5 },
+                { $sort: { createdAt: -1 } }
+            ],
+            statusCtx
+        )).toEqual([
+            { $match: { status: 'active' } },
+            { $sort: { createdAt: -1 } },
+            { $limit: 5 }
+        ]);
+
+        // Unpinned conjunct with non-plain/multi-key condition inside match
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { status: { $eq: 'a', $ne: 'b' } } }, { $sort: { status: 1 } } ],
+            1,
+            statusCtx
+        )).toBeNull();
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { $and: [ {} ] } }, { $sort: { status: 1 } } ],
+            1,
+            statusCtx
+        )).toBeNull();
+        // Direct call without context works cleanly
+        expect( proveSortKeyPruningByUpstreamEquality(
+            [ { $match: { _id: 99 } }, { $sort: { createdAt: -1 } } ],
+            1
+        )).toEqual({ replacementStage: null });
     });
 });

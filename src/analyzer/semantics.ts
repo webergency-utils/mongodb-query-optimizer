@@ -20,6 +20,7 @@ import {
 } from './expressions';
 import { analyzeFilter } from './filters';
 import { analyzeProjection } from './projections';
+import { getActiveSession } from '../session.js';
 import { isPlainObject } from '../utils.js';
 
 export function joinCardinality(
@@ -1254,17 +1255,19 @@ function analyzeKnownStage(
     }
 }
 
-const defaultStageSemanticsCache = new WeakMap<object, StageSemantics>();
-
 export function analyzeStage(
     stage           : unknown,
     index           = 0,
     suppliedContext?: Partial<SemanticAnalysisContext>
 ): StageSemantics
 {
-    if( suppliedContext === undefined && isPlainObject( stage ))
+    const cache = suppliedContext === undefined && isPlainObject( stage )
+        ? getActiveSession()?.stageSemantics
+        : undefined;
+
+    if( cache !== undefined )
     {
-        const cached = defaultStageSemanticsCache.get( stage );
+        const cached = cache.get( stage as object );
 
         if( cached !== undefined )
         {
@@ -1317,10 +1320,7 @@ export function analyzeStage(
 
     summary.observable = observableFromStage( summary );
 
-    if( suppliedContext === undefined )
-    {
-        defaultStageSemanticsCache.set( stage, index === 0 ? summary : { ...summary, index : 0 } );
-    }
+    cache?.set( stage as object, index === 0 ? summary : { ...summary, index: 0 } );
 
     return summary;
 }

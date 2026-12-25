@@ -403,9 +403,7 @@ describe('proveGroupFilterPushdown', () =>
         expect(proveGroupFilterPushdown(group, { $match: { _id: { $gte: new Date('2025-01-01') } } })?.prefilterStage).toEqual({
             $match: { dept: { $exists: true, $ne: null } },
         });
-        expect(proveGroupFilterPushdown(group, { $match: { _id: { $ne: null } } })?.prefilterStage).toEqual({
-            $match: { dept: { $exists: true, $ne: null } },
-        });
+        expect(proveGroupFilterPushdown(group, { $match: { _id: { $ne: null } } })).toBeNull();
         expect(proveGroupFilterPushdown(group, { $match: { _id: 42 } })?.prefilterStage).toEqual({
             $match: { dept: { $exists: true, $ne: null } },
         });
@@ -827,5 +825,76 @@ describe('optimizePipeline execution parity for group filter pushdown', () =>
                 $or: [ 'invalid' ]
             }
         });
+    });
+
+    it('gates computed _id pushdown on null-propagating and empty-string-on-null whitelists', () =>
+    {
+        // Unsupported operators ($type, $isArray, $not) must never push { $exists: true, $ne: null }
+        expect(proveGroupFilterPushdown({ $group: { _id: { $type: '$x' }, n: { $sum: 1 } } }, { $match: { _id: 'missing' } })).toBeNull();
+        expect(proveGroupFilterPushdown({ $group: { _id: { $isArray: '$x' }, n: { $sum: 1 } } }, { $match: { _id: false } })).toBeNull();
+        expect(proveGroupFilterPushdown({ $group: { _id: { $not: '$x' }, n: { $sum: 1 } } }, { $match: { _id: true } })).toBeNull();
+        expect(proveGroupFilterPushdown({ $group: { _id: { t: { $type: '$x' } }, n: { $sum: 1 } } }, { $match: { '_id.t': 'missing' } })).toBeNull();
+
+        // NULL_PROPAGATING_UNARY_OPS ($year) rejects null while allowing '' and $ne: null
+        const yearGroup = { $group: { _id: { $year: '$date' }, n: { $sum: 1 } } };
+        expect(proveGroupFilterPushdown(yearGroup, { $match: { _id: '' } })?.prefilterStage).toEqual({ $match: { date: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(yearGroup, { $match: { _id: { $ne: null } } })?.prefilterStage).toEqual({ $match: { date: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(yearGroup, { $match: { _id: { $eq: 2025 } } })?.prefilterStage).toEqual({ $match: { date: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(yearGroup, { $match: { _id: { $in: [ 2024, 2025 ] } } })?.prefilterStage).toEqual({ $match: { date: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(yearGroup, { $match: { _id: { $gt: 2020 } } })?.prefilterStage).toEqual({ $match: { date: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(yearGroup, { $match: { _id: { $gte: 2020 } } })?.prefilterStage).toEqual({ $match: { date: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(yearGroup, { $match: { _id: null } })).toBeNull();
+        expect(proveGroupFilterPushdown(yearGroup, { $match: { _id: { $lt: 2025 } } })).toBeNull();
+
+        // EMPTY_STRING_ON_NULL_UNARY_OPS ($toUpper) rejects null and ''
+        const upperGroup = { $group: { _id: { $toUpper: '$dept' }, n: { $sum: 1 } } };
+        expect(proveGroupFilterPushdown(upperGroup, { $match: { _id: 'SALES' } })?.prefilterStage).toEqual({ $match: { dept: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(upperGroup, { $match: { _id: { $gt: '' } } })?.prefilterStage).toEqual({ $match: { dept: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(upperGroup, { $match: { _id: { $gte: 'A' } } })?.prefilterStage).toEqual({ $match: { dept: { $exists: true, $ne: null } } });
+        expect(proveGroupFilterPushdown(upperGroup, { $match: { _id: { $gte: '' } } })).toBeNull();
+        expect(proveGroupFilterPushdown(upperGroup, { $match: { _id: { $ne: null } } })).toBeNull();
+        expect(proveGroupFilterPushdown(upperGroup, { $match: { _id: undefined } })).toBeNull();
+
+        // Composite _id with multi-key op fails validation cleanly
+        expect(proveGroupFilterPushdown(
+            { $group: { _id: { a: { $year: '$d', extra: 1 } } } },
+            { $match: { '_id.a': 2025 } }
+        )).toBeNull();
+    });
+
+    it('preserves exact object semantics on composite _id matches and prevents oscillation', () =>
+    {
+        const compGroup = { $group: { _id: { a: '$a', b: '$b' }, n: { $sum: 1 } } };
+
+        // Partial match retains postfilter
+        expect(proveGroupFilterPushdown(compGroup, { $match: { _id: { a: 1 } } })).toEqual({
+            prefilterStage: { $match: { a: 1 } },
+            postfilterStage: { $match: { _id: { a: 1 } } }
+        });
+
+        // Empty or operator-keyed object match is rejected
+        expect(proveGroupFilterPushdown(compGroup, { $match: { _id: {} } })).toBeNull();
+        expect(proveGroupFilterPushdown(compGroup, { $match: { _id: { $ne: 1 } } })).toBeNull();
+
+        // subVal === null skips pushing that key while retaining postfilter
+        expect(proveGroupFilterPushdown(compGroup, { $match: { _id: { a: 1, b: null } } })).toEqual({
+            prefilterStage: { $match: { a: 1 } },
+            postfilterStage: { $match: { _id: { a: 1, b: null } } }
+        });
+
+        // Literal operator subdoc is wrapped in $eq in prefilter and retained in postfilter
+        expect(proveGroupFilterPushdown(compGroup, { $match: { _id: { a: { $gt: 1 }, b: 2 } } })).toEqual({
+            prefilterStage: { $match: { a: { $eq: { $gt: 1 } }, b: 2 } },
+            postfilterStage: { $match: { _id: { a: { $gt: 1 }, b: 2 } } }
+        });
+
+        // Oscillation regression: covered projection before $group with $year does not duplicate $match
+        const oscPipeline = [
+            { $group: { _id: { y: { $year: '$date' } }, count: { $sum: 1 } } },
+            { $match: { '_id.y': 2025 } }
+        ];
+        const optimized = optimizePipeline(oscPipeline);
+        const dateMatches = optimized.filter(( s: any ) => '$match' in s && s.$match.date !== undefined);
+        expect(dateMatches).toHaveLength(1);
     });
 });

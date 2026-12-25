@@ -120,6 +120,7 @@ describe('explicit immutable transformation registries', () =>
         const status = getPipelineTransformationRegistryStatus();
 
         expect(status.active).toEqual([
+            'expr-match-normalization',
             'filter-optimization',
             'adjacent-match-merging',
             'group-filter-pushdown',

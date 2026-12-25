@@ -59,8 +59,9 @@ function isLiteral(value: unknown): boolean
 }
 
 function normalizeBinaryComparison(
-    operator: string,
-    args: unknown[],
+    operator            : string,
+    args                : unknown[],
+    allowedScalarFields?: ReadonlySet<string>
 ): Record<string, any> | null
 {
     if (!Array.isArray(args) || args.length !== 2)
@@ -81,6 +82,10 @@ function normalizeBinaryComparison(
     if (arg0IsPath && isLiteral(arg1))
     {
         const field = arg0.slice(1);
+        if (allowedScalarFields && !allowedScalarFields.has(field))
+        {
+            return null;
+        }
         const lit1 = unwrapLiteral(arg1);
         switch (operator)
         {
@@ -110,6 +115,10 @@ function normalizeBinaryComparison(
     if (arg1IsPath && isLiteral(arg0))
     {
         const field = arg1.slice(1);
+        if (allowedScalarFields && !allowedScalarFields.has(field))
+        {
+            return null;
+        }
         const lit0 = unwrapLiteral(arg0);
         switch (operator)
         {
@@ -140,7 +149,8 @@ function normalizeBinaryComparison(
 }
 
 export function proveExprToNativeMatch(
-    exprObject: unknown,
+    exprObject          : unknown,
+    allowedScalarFields?: ReadonlySet<string>
 ): Record<string, any> | null
 {
     if (!isPlainObject(exprObject))
@@ -168,7 +178,7 @@ export function proveExprToNativeMatch(
 
         for (const item of value)
         {
-            const normalizedItem = proveExprToNativeMatch(item);
+            const normalizedItem = proveExprToNativeMatch(item, allowedScalarFields);
             if (!normalizedItem)
             {
                 return null;
@@ -214,7 +224,7 @@ export function proveExprToNativeMatch(
         const branches: Record<string, any>[] = [];
         for (const item of value)
         {
-            const normalizedBranch = proveExprToNativeMatch(item);
+            const normalizedBranch = proveExprToNativeMatch(item, allowedScalarFields);
             if (!normalizedBranch)
             {
                 return null;
@@ -239,6 +249,12 @@ export function proveExprToNativeMatch(
             || !('regex' in value)
             || specKeys.some((k) => k !== 'input' && k !== 'regex' && k !== 'options')
         )
+        {
+            return null;
+        }
+
+        const field = value.input.slice(1);
+        if (allowedScalarFields && !allowedScalarFields.has(field))
         {
             return null;
         }
@@ -297,7 +313,7 @@ export function proveExprToNativeMatch(
 
             if (isPlainObject(nestedOperand))
             {
-                return proveExprToNativeMatch(nestedOperand);
+                return proveExprToNativeMatch(nestedOperand, allowedScalarFields);
             }
 
             return null;
@@ -310,12 +326,12 @@ export function proveExprToNativeMatch(
 
         if (innerOp === '$eq')
         {
-            return normalizeBinaryComparison('$ne', innerArgs);
+            return normalizeBinaryComparison('$ne', innerArgs, allowedScalarFields);
         }
 
         if (innerOp === '$ne')
         {
-            return normalizeBinaryComparison('$eq', innerArgs);
+            return normalizeBinaryComparison('$eq', innerArgs, allowedScalarFields);
         }
 
         if (innerOp === '$in')
@@ -324,8 +340,14 @@ export function proveExprToNativeMatch(
             const lit1 = unwrapLiteral(arg1);
             if (isFieldPath(arg0) && isLiteral(arg1) && Array.isArray(lit1))
             {
+                const field = arg0.slice(1);
+                if (allowedScalarFields && !allowedScalarFields.has(field))
+                {
+                    return null;
+                }
+
                 return {
-                    [arg0.slice(1)]: {
+                    [field]: {
                         $nin: lit1.map(unwrapLiteral),
                     },
                 };
@@ -335,7 +357,7 @@ export function proveExprToNativeMatch(
         return null;
     }
 
-    return normalizeBinaryComparison(operator, value);
+    return normalizeBinaryComparison(operator, value, allowedScalarFields);
 }
 
 function containsVariableReference( value: unknown, varToken: string ): boolean
@@ -359,7 +381,8 @@ function containsVariableReference( value: unknown, varToken: string ): boolean
 }
 
 export function proveCorrelatedLookupEqualityNormalization(
-    stage: unknown
+    stage               : unknown,
+    allowedScalarFields?: ReadonlySet<string>
 ): Record<string, any> | null
 {
     if(
@@ -436,6 +459,11 @@ export function proveCorrelatedLookupEqualityNormalization(
 
     const localField = letBinding.slice( 1 );
     const foreignField = foreignOperand.slice( 1 );
+
+    if( allowedScalarFields && ( !allowedScalarFields.has( localField ) || !allowedScalarFields.has( foreignField )))
+    {
+        return null;
+    }
     const remainingPipeline = spec.pipeline.slice( 1 );
     const varStillUsed = containsVariableReference( remainingPipeline, varOperand );
 

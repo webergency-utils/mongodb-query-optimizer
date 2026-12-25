@@ -3,8 +3,13 @@ const optimizer = require( './dist/index.cjs' );
 
 const {
     optimizePipeline,
+    optimizePipelineWithReport,
     optimizeFilter,
-    getStageInfo
+    optimizeFilterWithReport,
+    getStageInfo,
+    toAbstractQuery,
+    formatAbstractQuery,
+    hashAbstractQuery
 } = optimizer;
 
 const KNOWN_STAGE_NAMES = [
@@ -243,45 +248,65 @@ function createFuzzedOptions( provider )
         return undefined;
     }
 
-    return {
+    const opts = {
         strictFieldOrder : provider.consumeBoolean(),
         strictErrors     : provider.consumeBoolean()
     };
+
+    if( provider.consumeBoolean() )
+    {
+        opts.scalarFields = [ provider.pickValue( FIELD_NAMES ) ];
+    }
+
+    return opts;
 }
 
 module.exports.fuzz = function( data )
 {
-    try
+    const provider = new FuzzedDataProvider( data );
+    const action = provider.consumeIntegralInRange( 0, 5 );
+    const options = createFuzzedOptions( provider );
+
+    if( action === 0 || action === 5 )
     {
-        const provider = new FuzzedDataProvider( data );
-        const action = provider.consumeIntegralInRange( 0, 3 );
-        const options = createFuzzedOptions( provider );
-
-        if( action === 0 || action === 3 )
-        {
-            const pipeline = createFuzzedPipeline( provider );
-            optimizePipeline( pipeline, options );
-        }
-
-        if( action === 1 || action === 3 )
-        {
-            const filter = createFuzzedValue( provider, 0, 3 );
-            optimizeFilter( filter, options );
-        }
-
-        if( action === 2 || action === 3 )
-        {
-            const stage = createFuzzedStage( provider );
-            getStageInfo( stage );
-        }
+        const pipeline = createFuzzedPipeline( provider );
+        optimizePipeline( pipeline, options );
+        optimizePipelineWithReport( pipeline, options );
     }
-    catch( e )
-    {
-        if( e instanceof RangeError || e instanceof TypeError )
-        {
-            return;
-        }
 
-        throw e;
+    if( action === 1 || action === 5 )
+    {
+        const filter = createFuzzedValue( provider, 0, 3 );
+        optimizeFilter( filter, options );
+        optimizeFilterWithReport( filter, options );
+    }
+
+    if( action === 2 || action === 5 )
+    {
+        const stage = createFuzzedStage( provider );
+        getStageInfo( stage );
+    }
+
+    if( action === 3 || action === 5 )
+    {
+        const value = createFuzzedValue( provider, 0, 3 );
+        const shape = toAbstractQuery( value, {
+            preserveCollectionNames : provider.consumeBoolean(),
+            preserveRegexFlags      : provider.consumeBoolean(),
+            bucketInCardinality     : provider.consumeBoolean()
+        });
+        formatAbstractQuery( shape );
+        hashAbstractQuery( shape );
+    }
+
+    if( action === 4 )
+    {
+        const cyclic = { a: 1 };
+        cyclic.self = cyclic;
+        const shape = toAbstractQuery( cyclic );
+        formatAbstractQuery( shape );
+        hashAbstractQuery( cyclic );
+        optimizeFilter( cyclic, options );
+        optimizePipeline([ { $match: cyclic } ], options );
     }
 };

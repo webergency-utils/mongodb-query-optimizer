@@ -231,8 +231,14 @@ export const pipelineProofManifest: readonly TransformationProofEvidence<Pipelin
         'u9-generated-nested-expr-match-normalization',
         'feat-expr-match-normalization-oracle',
         {
-            status: 'inactive',
-            reason: '$expr equality compares array values as discrete types, whereas MQL equality automatically traverses array elements; rewriting to MQL expands result sets on polymorphic data.'
+            status: 'active',
+            proofRecheckNote: 'Proof audited: production registry gates $expr-to-MQL and correlated $lookup equality normalization strictly on caller-declared scalarFields so polymorphic array values never expand result sets.',
+            mixedShapeCaseIds: {
+                default: 'mixed-shape-match-pushdown',
+                strictFieldOrder: 'mixed-shape-match-pushdown',
+                strictErrors: 'mixed-shape-match-pushdown'
+            },
+            strictModeBehavior: 'constrained'
         }
     ),
     evidence(
