@@ -1,6 +1,6 @@
 {
   "name": "@webergency-utils/mongodb-query-optimizer",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Deterministic, zero-dependency MongoDB query and aggregation pipeline optimizer with formal correctness proofs.",
   "type": "module",
   "author": "radixxko",
@@ -66,6 +66,7 @@
     "vitest": "^5.0.3"
   },
   "overrides": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "tar": "^8.2.1"
   }
 }
